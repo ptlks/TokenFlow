@@ -1,0 +1,105 @@
+#include "scheduler.hpp"
+#include <iostream>
+#include <random>
+#include <stdexcept>
+
+using namespace flow;
+
+void check(bool condition) {
+    if (!condition) throw std::runtime_error("invariant violated");
+}
+
+Scheduler scenario(Policy policy, double late = 70, bool cooldown = false) {
+    Scheduler engine({8192, 4, policy,4,2000,true,cooldown});
+    engine.submit({1, 4000, 96, 0, 300, 300, 400});
+    engine.submit({2, 2000, 48, 0, 100, 100, 120});
+    engine.step(0);
+    engine.submit({3, 3500, 84, 1, 200, 150, 250});
+    engine.submit({4, 1000, 24, 1, 50, 20, late});
+    engine.step(1);
+    return engine;
+}
+
+int main() {
+    check(scenario(Policy::fcfs).used() == 6144);
+    check(scenario(Policy::fit, 90).used() == 7168);
+    check(scenario(Policy::guarded, 90).used() == 6144);
+    Scheduler cold({8192,4,Policy::guarded});
+    for (auto req : {Request{1,4000,96,0,300,0,0},Request{2,2000,48,0,100,0,0},
+                     Request{3,3500,84,0,200,0,0},Request{4,1000,24,0,50,0,0}})
+        cold.submit(req);
+    cold.step(0);
+    check(cold.used()==6144);
+    auto engine = scenario(Policy::guarded);
+    check(engine.used() == 7168 && engine.metrics().bypasses == 1);
+    engine.remove(2);
+    engine.step(101);
+    check(engine.metrics().blocked_rounds == 1);
+    engine.remove(4);
+    engine.step(131);
+    check(engine.metrics().margin > 0.2 && engine.active().back().id == 3);
+    check(!engine.remove(4));
+    auto protected_queue = scenario(Policy::guarded,70,true);
+    protected_queue.remove(2);
+    protected_queue.step(101);
+    protected_queue.remove(4);
+    protected_queue.step(131);
+    protected_queue.remove(3);
+    protected_queue.submit({5,2000,48,132,100,100,120});
+    protected_queue.submit({6,3500,84,132,200,150,250});
+    protected_queue.submit({7,1000,24,132,50,20,60});
+    protected_queue.step(132);
+    protected_queue.step(133);
+    check(protected_queue.waiting().size()==2);
+    protected_queue.remove(6);
+    protected_queue.submit({8,3500,84,134,200,150,250});
+    protected_queue.remove(7);
+    protected_queue.submit({9,1000,24,134,50,20,60});
+    protected_queue.step(134);
+    check(protected_queue.active().back().id==9 && protected_queue.waiting().front().id==8);
+    auto other = scenario(Policy::guarded);
+    other.remove(1);
+    other.step(101);
+    check(other.metrics().blocked_rounds == 0 && other.waiting().empty());
+    auto cancelled = scenario(Policy::guarded);
+    check(cancelled.remove(3));
+    cancelled.step(110);
+    check(cancelled.waiting().empty());
+    auto aged = scenario(Policy::guarded, 90);
+    aged.remove(4);
+    aged.submit({5, 128, 8, 2010, 10, 5, 15});
+    aged.step(2010);
+    check(aged.waiting().size() == 2);
+    Scheduler capped({100, 4, Policy::guarded, 1});
+    capped.submit({1, 69, 1, 0, 100, 90, 120});
+    capped.submit({2, 49, 1, 0, 100, 90, 120});
+    capped.submit({3, 9, 1, 0, 4, 2, 6});
+    capped.submit({4, 9, 1, 0, 4, 2, 6});
+    capped.step(0);
+    capped.step(1);
+    check(capped.metrics().bypasses == 1 && capped.waiting().size() == 2);
+    for (auto invalid : {Request{1, 5, 5, 0, 10, 1, 11}, Request{9, 90, 11, 0, 10, 1, 11}}) {
+        bool rejected = false;
+        try { capped.submit(invalid); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected);
+    }
+    for (auto policy : {Policy::sjf, Policy::hrrn}) {
+        Scheduler scheduler({100, 1, policy});
+        scheduler.submit({1, 2, 10, 0, 100, 70, 110});
+        scheduler.submit({2, 5, 8, 99, 10, 5, 20});
+        scheduler.step(100);
+        check(scheduler.active().front().id == (policy == Policy::sjf ? 2u : 1u));
+    }
+    std::mt19937 rng(2026);
+    for (auto policy : {Policy::fcfs, Policy::sjf, Policy::hrrn, Policy::fit, Policy::guarded}) {
+        Scheduler scheduler({100, 4, policy});
+        for (Id tick = 1; tick <= 2000; ++tick) {
+            if (!scheduler.active().empty()) scheduler.remove(scheduler.active()[rng()%scheduler.active().size()].id);
+            scheduler.submit({tick, 1 + int(rng()%80), 20, double(tick), 10, 5, 15});
+            scheduler.step(tick);
+            check(scheduler.used() <= 100 && scheduler.active().size() <= 4);
+        }
+    }
+    std::cout << "Scheduling scenarios and 10000 randomized steps passed\n";
+}

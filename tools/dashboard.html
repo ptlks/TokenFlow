@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · 单卡推理性能实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f8;color:#152e40;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}main,header>div{width:min(1180px,94vw);margin:auto}header{background:#112d41;color:white;padding:25px 0 30px}header>div,.line{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}.brand{color:#8fe1ce;font-weight:700;letter-spacing:2px}h1{font-size:27px;margin:7px 0}small,.muted{color:#5c7180;font-size:13px}header small{color:#bed1dd}button,select{cursor:pointer;font:inherit;border-radius:7px;border:1px solid #d3dfe4;background:white;padding:6px 13px;color:inherit}button[aria-pressed=true]{background:#08776e;color:white;border-color:#08776e}header button{background:transparent;border-color:#527080}header button[aria-pressed=true]{background:#99ead6;color:#14313b;border-color:#99ead6}main{padding:22px 0 50px}section{background:white;border:1px solid #dce5e9;border-radius:13px;padding:20px 23px;margin:16px 0}h2{font-size:17px;margin:0}p{margin:8px 0 0}#cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:15px}article{background:white;border:1px solid #dce5e9;padding:16px;border-radius:11px}strong{font-size:27px;font-weight:650;display:block}em{font-style:normal;font-size:13px;color:#567283;padding-left:4px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;margin:12px 0}td,th{padding:10px 11px;border-bottom:1px solid #edf1f3}td:first-child,th:first-child{text-align:left}th{color:#546d7b;font-weight:500;background:#f6f9fa}tr.on{background:#edf9f7}.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin:0 6px 0 0}#legend{display:flex;gap:18px;margin:12px 0;flex-wrap:wrap}.cols{display:grid;grid-template-columns:1.15fr 1fr;gap:16px}.cols section{margin:0;min-width:0}svg{display:block;width:100%;overflow:visible}svg text{font:12px "Segoe UI","Microsoft YaHei",sans-serif;fill:#577180}#bars{min-height:287px;margin-top:12px}.stack{display:flex;height:20px;border-radius:4px;overflow:hidden;background:#f1f5f7;margin:5px 0 17px}.queue{background:#eca84d}.run{background:#198b88}#note{border-left:3px solid #138579;background:#eff8f7;padding:10px 14px;margin-top:13px}.mini{font-size:12px}.samples{max-height:320px;overflow:auto}.samples th{position:sticky;top:0}.samples table{margin-top:6px}#policy button{margin:2px 4px 2px 0}a{color:#08776e}#curve{min-width:400px}.key{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+@media(max-width:850px){.cols{grid-template-columns:1fr}#cards{grid-template-columns:repeat(2,1fr)}section{padding:15px}strong{font-size:22px}h1{font-size:23px}}@media print{section,article{break-inside:avoid}.samples{max-height:none}body{print-color-adjust:exact}}
+</style></head><body>
+<header><div><div><div class="brand">TOKENFLOW　/　GPU BENCHMARK</div><h1>真实对话 · 单卡并发压测</h1><small>Qwen2.5-3B-Instruct Q4_K_M　 ·　RTX 4070 Laptop　 ·　llama.cpp b13689</small></div>
+<div><small>每批同时发送</small><div id="width"><button data-width="8">8 条</button> <button data-width="24">24 条</button></div></div></div></header>
+<main>
+<div class="line" id="scope" hidden style="margin-bottom:14px"><div class="key"><button data-mode="policy">策略对照 · 48 Token</button><button data-mode="limit">输出上限对照 · FCFS</button></div><small>真实首问 · 固定并发突发回放</small></div>
+<div class="line"><div id="policy"></div><div class="muted" id="context"></div></div>
+<div id="cards"></div>
+<section><div class="line"><h2>调度策略对照</h2><small>完成与首字从客户端计时 · 延迟单位 ms</small></div>
+<div class="scroll"><table><thead><tr><th>调度策略</th><th>成功 / 总数</th><th>完成均值</th><th>完成 P95</th><th>完成 P99</th><th>首字 P95</th><th>排队 P95</th><th>TPOT 均值</th><th>Token/s</th><th>请求/s</th></tr></thead><tbody id="compare"></tbody></table></div>
+<div id="note"></div></section>
+<div class="cols">
+<section><div class="line"><h2>延迟分布</h2><select id="metric" aria-label="延迟指标"><option value="e2e_ms">完成时间</option><option value="ttft_ms">首字延迟</option><option value="wait_ms">准入等待</option><option value="tpot_ms">每 Token 时间</option></select></div>
+<div id="legend"></div><div class="scroll"><svg viewBox="0 0 510 278" id="curve" role="img" aria-label="各调度策略的经验分布"></svg></div><small>横轴为延迟，纵轴为不超过该延迟的请求占比。相同占比下，越靠左越快。</small></section>
+<section><div class="line"><h2>平均耗时构成</h2><small>服务端 · ms</small></div>
+<p><span class="dot queue"></span>准入等待　<span class="dot run"></span>推理服务</p><div id="bars"></div></section>
+</div>
+<section>
+<div class="line"><h2>同批请求的排队与生成</h2><select id="batch" aria-label="查看批次"></select></div>
+<div class="line"><p><span class="dot queue"></span>等待准入　<span class="dot run"></span>模型生成</p><small id="batchLabel"></small></div>
+<div class="scroll"><svg style="min-width:640px" id="timeline" role="img" aria-label="各请求从服务端收齐到生成完成的时长"></svg></div>
+<small>按实际等待时间排序。每行从服务端收齐该请求起算，时间零点不包含客户端发送偏差。悬停查看时长。</small>
+</section>
+<section><div class="line"><h2 id="tableTitle"></h2><div class="key"><select id="language" aria-label="筛选语言"><option value="">全部语言</option><option value="zh">中文</option><option value="en">英文</option></select>
+<select id="sort" aria-label="排序"><option value="e2e_ms">完成最慢优先</option><option value="wait_ms">等待最长优先</option><option value="ttft_ms">首字最慢优先</option><option value="index">请求顺序</option></select><button id="export">导出明细 CSV</button></div></div>
+<p class="muted" id="details"></p>
+<div class="samples"><table><thead><tr><th>请求编号</th><th>批次</th><th>语言</th><th>输入 Token</th><th>输出 Token</th><th>排队 ms</th><th>首字 ms</th><th>完成 ms</th><th>TPOT ms</th><th>结束原因</th></tr></thead><tbody id="list"></tbody></table></div>
+</section>
+<footer class="muted"><b>实验口径</b>　<a href="https://huggingface.co/datasets/OpenAssistant/oasst1">OpenAssistant OASST1</a> 中英首问各 60 条，同一批内同时发出，排空后再发下一批。每种策略独立启动，24 条预热后先测 8 路再测 24 路，保留在线历史。首字取首段非空文本，排队含分词，TPOT 排除不足两个输出 Token 的请求。吞吐按各批实际耗时之和计算，不含预热和批间准备。每组只运行一次，P99 取最近秩，仅作探索。策略对照最多生成 48 个 Token；输出上限对照额外测试 256 个 Token。不评估回答质量。</footer>
+</main>
+<script>
+const reports=__REPORTS__;
+const pick=id=>document.getElementById(id);
+const names={fcfs:"FCFS · 先来先服务",cooldown:"Cooldown · 冷却保护",sjf:"SJF · 短任务优先",fit:"Fit",guarded:"Guarded",fixed:"Fixed",hrrn:"HRRN"};
+const colors={fcfs:"#4266b0",cooldown:"#008478",sjf:"#bf6128",long:"#8856aa"};
+for(const report of reports)if(report.summary.limit===256)report.summary.policy="long";
+const extended=reports.some(item=>item.summary.policy==="long");
+let mode="policy";
+let width=24,policy="fcfs",view=[];
+const label=(key)=>mode==="limit"?(key==="long"?"FCFS · 256 Token":"FCFS · 48 Token"):names[key]||key;
+const dot=key=>'<span class="dot" style="background:'+colors[key]+'"></span>'+label(key);
+const num=(value,digits=1)=>Number.isFinite(value)?value.toFixed(digits):"—";
+const series=()=>reports.filter(row=>row.summary.width===width && (mode==="limit"?["fcfs","long"].includes(row.summary.policy):row.summary.policy!=="long"));
+const current=()=>series().find(row=>row.summary.policy===policy);
+const samples=row=>row.groups.flatMap(group=>group.samples);
+function chart(){
+ const key=pick("metric").value;
+ const lines=series().map(row=>({key:row.summary.policy,values:samples(row).filter(item=>item.ok&&Number.isFinite(item[key])).map(item=>item[key]).sort((a,b)=>a-b)}));
+ const step=Math.max(1,Math.ceil(Math.max(...lines.flatMap(row=>row.values),0)/5));
+ const left=49,right=488,bottom=234,top=14;
+ let markup="";
+ for(let tick=0;tick<=5;tick++){
+  const x=left+(right-left)*tick/5,y=bottom-(bottom-top)*tick/5;
+  markup+='<path d="M'+left+' '+y+'H'+right+'" stroke="#dbe5ea"/><text x="40" y="'+(y+4)+'" text-anchor="end">'+tick*20+'%</text><text x="'+x+'" y="255" text-anchor="middle">'+tick*step+'</text>';
+ }
+ markup+='<text x="488" y="274" text-anchor="end">ms</text>';
+ for(const row of lines.sort((a,b)=>Number(a.key===policy)-Number(b.key===policy))){
+  let path="M"+left+" "+bottom;
+  row.values.forEach((value,index)=>{path+="H"+(left+(right-left)*value/(5*step))+"V"+(bottom-(bottom-top)*(index+1)/row.values.length)});
+  markup+='<path d="'+path+'" fill="none" stroke="'+colors[row.key]+'" stroke-width="'+(row.key===policy?2.7:1.6)+'" opacity="'+(row.key===policy?1:.76)+'"/>';
+ }
+ pick("curve").innerHTML=markup;
+ pick("legend").innerHTML=series().map(row=>'<span class="mini">'+dot(row.summary.policy)+'</span>').join("");
+}
+function timeline(){
+ const group=current().groups[Number(pick("batch").value)];
+ const rows=group.samples.filter(row=>row.ok).sort((a,b)=>a.wait_ms-b.wait_ms);
+ const step=Math.max(1,Math.ceil(Math.max(0,...rows.map(row=>row.wait_ms+row.service_ms))/6));
+ const scale=900/(6*step),height=rows.length*22+40;
+ const svg=pick("timeline");
+ svg.setAttribute("viewBox","0 0 1080 "+height);
+ pick("batchLabel").textContent="批次耗时 "+num(group.duration_ms)+" ms　·　输出 "+group.counts.tokens+" Token";
+ let markup="";
+ for(let tick=0;tick<=6;tick++){
+   const x=72+150*tick;
+   markup+='<path d="M'+x+' 29V'+height+'" stroke="#e2e9ed"/><text x="'+x+'" y="20" text-anchor="middle">'+(tick*step)+' ms</text>';
+ }
+ rows.forEach((row,index)=>{
+   const wait=row.wait_ms*scale,run=row.service_ms*scale;
+   markup+='<g transform="translate(0,'+(index*22+34)+')"><title>等待 '+num(row.wait_ms)+' ms · 生成 '+num(row.service_ms)+' ms · 首字 '+num(row.ttft_ms)+' ms</title><text x="5" y="11">#'+String(row.index+1).padStart(3,"0")+'</text><rect x="72" width="'+wait+'" height="13" fill="#eca84d"/><rect x="'+(72+wait)+'" width="'+run+'" height="13" fill="#198b88"/><text x="1076" text-anchor="end" y="11">'+row.tokens+' Token</text></g>';
+ });
+ svg.innerHTML=markup;
+}
+function details(){
+ const order=pick("sort").value,lang=pick("language").value;
+ view=samples(current()).filter(item=>!lang||item.lang===lang).sort((a,b)=>order==="index"?a.index-b.index:(b[order]??-1)-(a[order]??-1));
+ pick("tableTitle").textContent=label(policy)+" · 请求明细";
+ pick("details").textContent="显示 "+view.length+" 条 · 筛选仅影响明细与导出，同一编号对应同一首问。";
+ pick("list").innerHTML=view.map(item=>"<tr><td>#"+String(item.index+1).padStart(3,"0")+"</td><td>"+(Math.floor(item.index/width)+1)+"</td><td>"+(item.lang==="zh"?"中文":"英文")+"</td><td>"+num(item.prompt,0)+"</td><td>"+num(item.tokens,0)+"</td><td>"+num(item.wait_ms)+"</td><td>"+num(item.ttft_ms)+"</td><td>"+num(item.e2e_ms)+"</td><td>"+num(item.tpot_ms)+"</td><td>"+(item.ok?(item.finish==="length"?"达到上限":"自然结束"):"失败")+"</td></tr>").join("");
+}
+function render(){
+ const selected=current().summary;
+ pick("scope").style.display=extended?"flex":"none";
+ for(const button of document.querySelectorAll("#scope button"))button.setAttribute("aria-pressed",button.dataset.mode===mode);
+ document.querySelector("#compare").closest("section").querySelector("h2").textContent=mode==="limit"?"输出上限对照":"调度策略对照";
+ for(const button of document.querySelectorAll("#width button"))button.setAttribute("aria-pressed",Number(button.dataset.width)===width);
+ pick("policy").innerHTML=series().map(({summary:row})=>'<button data-policy="'+row.policy+'" aria-pressed="'+(row.policy===policy)+'">'+label(row.policy)+'</button>').join("");
+ pick("context").textContent=selected.total+" 条请求 · "+current().groups.length+" 批 · 进程峰值 "+selected.peak+" 个活跃槽";
+ pick("cards").innerHTML=[["首字延迟 P95",selected.ttft_ms_p95,"ms"],["完成时间 P95",selected.e2e_ms_p95,"ms"],["输出吞吐",selected.tok_s,"Token/s"],["排队时间中位数",selected.wait_ms_p50,"ms"]].map(([name,value,unit])=>'<article><span class="muted">'+name+'</span><strong>'+num(value)+'<em>'+unit+'</em></strong></article>').join("");
+ const summaries=series().map(row=>row.summary);
+ pick("compare").innerHTML=summaries.map(row=>'<tr class="'+(row.policy===policy?"on":"")+'"><td>'+dot(row.policy)+'</td><td>'+row.success+' / '+row.total+'</td>'+[row.e2e_ms_avg,row.e2e_ms_p95,row.e2e_ms_p99,row.ttft_ms_p95,row.wait_ms_p95,row.tpot_ms_avg,row.tok_s,row.req_s].map(value=>'<td>'+num(value)+'</td>').join("")+'</tr>').join("");
+ pick("note").textContent=label(policy)+"　·　"+selected.calibrated+" 条请求启用长度预测，"+selected.capped+" 条达到输出上限，观察到 "+selected.opportunities+" 轮可回填机会，实际回填 "+selected.bypasses+" 次。"+(selected.opportunities===0?"本组没有触发 KV 容量回填。":"");
+ const max=Math.max(...summaries.map(row=>row.wait_ms_avg+row.service_ms_avg));
+ pick("bars").innerHTML=summaries.map(row=>'<div class="line"><b>'+label(row.policy)+'</b><small>'+num(row.wait_ms_avg)+' + '+num(row.service_ms_avg)+'</small></div><div class="stack"><div class="queue" style="width:'+row.wait_ms_avg/max*100+'%"></div><div class="run" style="width:'+row.service_ms_avg/max*100+'%"></div></div>').join("")+'<small>准入等待含分词。推理服务从获得槽位到结束生成。两者之和不含客户端传输开销。</small>';
+ const previous=Number(pick("batch").value);
+ pick("batch").innerHTML=current().groups.map((group,index)=>'<option value="'+index+'">第 '+(index+1)+' 批 / '+current().groups.length+'</option>').join("");
+ pick("batch").value=Math.min(previous,current().groups.length-1);
+ chart();details();timeline();
+}
+pick("batch").onchange=timeline;
+pick("scope").onclick=event=>{if(event.target.dataset.mode){mode=event.target.dataset.mode;policy="fcfs";render()}};
+pick("width").onclick=event=>{if(event.target.dataset.width){width=Number(event.target.dataset.width);render()}};
+pick("policy").onclick=event=>{if(event.target.dataset.policy){policy=event.target.dataset.policy;render()}};
+pick("metric").onchange=chart;pick("sort").onchange=details;pick("language").onchange=details;
+pick("export").onclick=()=>{
+ const fields=["index","id","lang","status","prompt","tokens","lag_ms","wait_ms","ttft_ms","e2e_ms","tpot_ms","service_ms","finish"];
+ const csv=[fields.join(","),...view.map(row=>fields.map(key=>key==="index"?row.index+1:(row[key]??"")).join(","))].join("\r\n");
+ const link=document.createElement("a");link.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));link.download=policy+"-"+width+".csv";link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+render();
+</script></body></html>

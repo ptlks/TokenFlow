@@ -1,0 +1,9 @@
+ctx=8192 per_seq=8192 slots=4 batch=256
+elapsed_ms=368.962 opportunities=0 bypasses=0 slot=0 prompt=23 first_ms=323.341 end_ms=368.958 output_ids=19,17,151645,
+elapsed_ms=105.29 opportunities=0 bypasses=0 slot=1 prompt=117 first_ms=83.223 end_ms=105.286 output_ids=3430,23649,151645,
+elapsed_ms=67.0991 opportunities=0 bypasses=0 slot=0 prompt=23 first_ms=23.5844 end_ms=55.3177 output_ids=19,17,151645, slot=1 prompt=117 first_ms=41.5527 end_ms=67.0955 output_ids=3430,23649,151645,
+elapsed_ms=42.7808 opportunities=0 bypasses=0 slot=0 prompt=23 first_ms=20.8581 end_ms=42.7773 output_ids=19,17,151645, slot=1 prompt=117 first_ms=0 end_ms=20.868 output_ids=
+elapsed_ms=56.0991 opportunities=0 bypasses=0 slot=1 prompt=117 first_ms=34.2389 end_ms=56.0957 output_ids=3430,23649,151645,
+greedy_match=1
+synthetic_fcfs elapsed_ms=2406.97 opportunities=47 bypasses=0 slot=0 prompt=4080 first_ms=1435.89 end_ms=1730.87 output_ids=785,4226,374,220,16,22,488,220,17,20,284,220,19,17,624,785, slot=1 prompt=2032 first_ms=737.752 end_ms=1028.57 output_ids=16,22,488,220,17,20,284,220,19,17,198,54815,11,279,4226,374, slot=2 prompt=3568 first_ms=2257.56 end_ms=2406.97 output_ids=1249,11625,279,3491,11,582,1184,311,15442,279,7493,17767,16,22,488,220, slot=3 prompt=1008 first_ms=2106.42 end_ms=2282.28 output_ids=16,22,488,220,17,20,284,220,19,17,151645,
+synthetic_fit elapsed_ms=2475.28 opportunities=1 bypasses=1 slot=0 prompt=4080 first_ms=1651.42 end_ms=1953.29 output_ids=785,4226,374,220,16,22,488,220,17,20,284,220,19,17,624,785, slot=1 prompt=2032 first_ms=952.198 end_ms=1242.39 output_ids=16,22,488,220,17,20,284,220,19,17,198,54815,11,279,4226,374, slot=2 prompt=3568 first_ms=2332.41 end_ms=2475.27 output_ids=1249,11625,279,3491,11,582,1184,311,15442,279,7493,17767,16,22,488,220, slot=3 prompt=1008 first_ms=490.029 end_ms=805.205 output_ids=16,22,488,220,17,20,284,220,19,17,151645,

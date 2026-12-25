@@ -1,0 +1,129 @@
+"""Replay public, reviewed OASST1 root prompts without exporting text."""
+import argparse
+import gzip
+import hashlib
+import http.client
+import json
+import random
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from compare import instance, metrics, PORT
+
+DIGEST = "286a6e9a5a413b3272ae9c0b5a20d327983dea1c24342ae28cb244a6da65185c"
+SEED = 202612
+LIMIT = 48
+
+
+def select(path):
+    with path.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != DIGEST:
+            raise ValueError("OASST1 checksum mismatch")
+    groups = {"en":[], "zh":[]}
+    seen = set()
+    with gzip.open(path) as source:
+        for line in source:
+            row = json.loads(line)
+            if row["role"] != "prompter" or row.get("parent_id") or row["lang"] not in groups:
+                continue
+            if not row["review_result"] or row["deleted"] or row["synthetic"]:
+                continue
+            if any(row["labels"].get(label,{}).get("value",1)>0 for label in
+                   ("pii","spam","not_appropriate","hate_speech","sexual_content","violence")):
+                continue
+            text = row["text"]
+            if not text.strip() or text in seen or len(text.encode()) > 7500 or "\0" in text:
+                continue
+            seen.add(text)
+            groups[row["lang"]].append((row["message_id"], row["lang"], text))
+    rng = random.Random(SEED)
+    rows = rng.sample(groups["zh"],72)+rng.sample(groups["en"],72)
+    warm, test = rows[:12]+rows[72:84], rows[12:72]+rows[84:]
+    rng.shuffle(test)
+    return warm, test
+
+
+def request(item, index, target, limit):
+    uid, lang, text = item
+    payload = json.dumps({"stream":True,"messages":[{"role":"user","content":text}],
+                          "max_tokens":limit},ensure_ascii=False).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    time.sleep(max(0,target-time.monotonic()))
+    sent = time.monotonic()
+    record = {"id":uid,"index":index,"lang":lang,"lag_ms":(sent-target)*1000}
+    first = None
+    try:
+        conn.request("POST","/v1/chat/completions",payload,{"Content-Type":"application/json"})
+        response = conn.getresponse()
+        record["status"] = response.status
+        if response.status != 200:
+            return record
+        for line in response:
+            if line.strip()==b"data: [DONE]":
+                record["ok"] = first is not None and "tokens" in record
+                break
+            if not line.startswith(b"data: "):
+                continue
+            chunk = json.loads(line[6:])
+            if "error" in chunk:
+                break
+            choice = chunk["choices"][0]
+            if choice["delta"]["content"] and first is None:
+                first = time.monotonic()
+                record["ttft_ms"] = (first-sent)*1000
+            if "tokenflow" in chunk:
+                record.update(chunk["tokenflow"])
+                record["finish"] = choice["finish_reason"]
+    except (OSError,http.client.HTTPException,ValueError) as error:
+        record["error"] = type(error).__name__
+    finally:
+        record["e2e_ms"] = (time.monotonic()-sent)*1000
+        conn.close()
+    return record
+
+
+def burst(pool, items, offset, limit):
+    before = metrics()
+    start = time.monotonic()+0.08
+    jobs = [pool.submit(request,item,offset+index,start,limit) for index,item in enumerate(items)]
+    samples = [job.result() for job in jobs]
+    for _ in range(200):
+        after = metrics()
+        if not (after["outstanding"] or after["reserved"] or after["active"]):
+            break
+        time.sleep(.01)
+    else:
+        raise RuntimeError("KV or queue was not drained")
+    elapsed = max(row["lag_ms"]+row["e2e_ms"] for row in samples) - min(row["lag_ms"] for row in samples)
+    return {"samples":samples,"duration_ms":elapsed,
+            "counts":{key:after[key]-before[key] for key in
+                      ("tokens","completed","rejected","cancelled","opportunities","bypasses",
+                       "steps","blocked","calibrated")},"peak":after["peak"]}
+
+
+def measure(policy, warm, test, limit):
+    suffix = "" if limit == LIMIT else f"-{limit}"
+    path = Path("build",f"oasst-{policy}{suffix}.jsonl")
+    with instance(policy), ThreadPoolExecutor(24) as pool, path.open("w") as output:
+        for offset in range(0,len(warm),8):
+            result = burst(pool,warm[offset:offset+8],offset,limit)
+            if result["counts"]["completed"] != 8:
+                raise RuntimeError("warm-up failed")
+        for width in [8,24]:
+            for offset in range(0,len(test),width):
+                result = burst(pool,test[offset:offset+width],offset,limit)
+                row = {"policy":policy,"width":width,"offset":offset,"limit":limit,**result}
+                print(json.dumps(row),file=output,flush=True)
+                print(policy,width,offset,result["counts"]["completed"],round(result["duration_ms"]),flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit",type=int,choices=[48,256],default=LIMIT)
+    parser.add_argument("--policies",nargs="+",choices=["fcfs","sjf","hrrn","fit","cooldown","guarded","fixed"],
+                        default=["fcfs","cooldown","sjf"])
+    args = parser.parse_args()
+    warm, test = select(Path(".local/oasst.gz"))
+    for policy in args.policies:
+        measure(policy,warm,test,args.limit)
