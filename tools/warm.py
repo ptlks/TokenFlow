@@ -47,7 +47,7 @@ def experiment(policy, profile):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", choices=PROFILES, default="base")
-    parser.add_argument("--policies", nargs="+", choices=["fixed","guarded","fcfs","fit","sjf","hrrn","cooldown"],
+    parser.add_argument("--policies", nargs="+", choices=["fixed","guarded","fcfs","fit","bounded","sjf","hrrn","cooldown","adaptive","adaptive-cap"],
                         default=["guarded","fixed","fcfs"])
     args = parser.parse_args()
     prefix = "warm" if args.profile=="base" else "tight"

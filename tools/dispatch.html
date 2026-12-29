@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenFlow · 调度回放</title>
+<style>
+:root{--ink:#162e3a;--dim:#566c77;--line:#d5e0df;--teal:#007461;--clay:#b04624;--blue:#3868ae}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:#f6f8f7;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1056px,96%);margin:20px auto 60px}
+header,.row,nav,label,.legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+header,.row{justify-content:space-between}
+header{border-bottom:1px solid var(--line);padding:0 0 15px;font-size:19px}
+header span{color:var(--teal)}
+h1{font-size:clamp(25px,4vw,36px);line-height:1.35;margin:24px 0 6px}
+h2{font-size:19px;margin:0}
+p,small,label,.legend,summary{color:var(--dim);font-size:14px}
+p{margin:6px 0 14px}
+section{padding:22px 25px;background:#fff;border:1px solid var(--line);border-radius:12px;margin:16px 0}
+button,select{background:#fff;color:var(--ink);font:inherit;border:1px solid #aebfc5;border-radius:6px;padding:5px 10px;cursor:pointer}
+button:hover,button[aria-pressed=true]{color:var(--teal);border-color:var(--teal)}
+:focus-visible{outline:2px solid #336bad;outline-offset:2px}
+nav{margin-top:18px}label{gap:8px}
+.summary{overflow-x:auto;margin:10px 0}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+td,th{text-align:right;padding:8px 10px;border-bottom:1px solid #e5ebe9}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+th{font-size:13px;font-weight:500;color:var(--dim)}
+td:nth-child(2){color:var(--teal);font-weight:650}
+.legend{font-size:13px}
+.legend span:before{content:"";display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--c);margin-right:5px}
+#grid{display:grid;grid-template-columns:repeat(24,1fr);gap:5px;margin:14px 0}
+#grid button{padding:5px 0;border:1px solid transparent;background:#e8f3ee;color:#095645;font-size:13px}
+#grid .late{background:#fff3d8;color:#885800}
+#grid .expired{background:#f9e6df;color:#983818}
+#grid button[aria-pressed=true]{border-color:var(--ink);box-shadow:0 0 0 1.5px var(--ink)}
+#pick{background:#edf5f3;color:var(--ink);border-left:3px solid var(--teal);padding:10px 14px;margin:12px 0}
+#info{margin:6px 0}
+#bars{margin:18px 0 22px}
+.metric{display:grid;grid-template-columns:154px minmax(50px,1fr) 104px;gap:12px;align-items:center;min-height:35px;font-size:14px}
+.metric .track{background:#eef2f3;position:relative;height:15px;border-radius:2px}
+.track i{position:absolute;left:0;top:0;height:100%;border-radius:2px;background:var(--blue)}
+.track:after{content:"";position:absolute;left:var(--limit);top:-10px;bottom:-10px;border-left:1.5px dashed #a75a31}
+.metric b{text-align:right;font-weight:550}
+#events{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 12px}
+#events button{font-size:14px;padding:8px 14px;text-align:left}
+#events button strong{display:block;font-weight:650}
+#events .lost{background:#fff5e8;border-color:#c47c45}
+summary{cursor:pointer;color:var(--teal)}details{margin-top:10px}
+@media(max-width:680px){
+ main{width:95%;margin-top:14px}section{padding:14px}#grid{grid-template-columns:repeat(12,1fr);gap:4px}
+ #grid button{font-size:12px}.metric{grid-template-columns:100px 1fr 75px;gap:7px;font-size:12px}
+ label,small{font-size:13px}select,button{padding:4px 7px}nav{gap:8px}header{font-size:17px}
+}
+</style>
+<main>
+<header><b>TokenFlow <span>/</span> 调度回放</b><small>Qwen2.5 3B · 4 个执行槽 · 每秒 6 条</small></header>
+<h1 id="title"></h1>
+<p id="intro"></p>
+<section>
+<h2 id="overview">两轮实测</h2>
+<div class="summary"><table>
+<thead><tr><th id="condition"></th><th>按时 / 发送</th><th>完成</th><th>超时</th><th>被超过</th><th>错失机会</th><th>被超过后又错失</th><th>长请求完成</th><th>生成 token</th></tr></thead>
+<tbody id="totals"></tbody>
+</table></div>
+<small>按时指两秒内收到首段非空文本且最终完成。长请求的输出上限为 256 token，占三分之一。被超过和错失机会按请求数计，同一条只计一次。</small>
+<details><summary>什么叫错失机会？</summary>
+<p>后来的请求先上卡，算一次超过。如果这一刻老请求也能执行，而新请求用掉了最后一个槽，或者让剩余 KV 位置不够放下老请求，就算老请求错失了一次机会。两种情况都通过实际执行次序逐条核对。</p></details>
+</section>
+<section>
+<div class="row"><h2>选择一条请求</h2>
+<div class="legend"><span style="--c:#a0d8bf">按时</span><span style="--c:#efc769">首字晚到</span><span style="--c:#e3a088">排队超时</span></div></div>
+<nav>
+<label><span id="label"></span><select id="variant"></select></label>
+<label>轮次<select id="trial"><option value="1">第 1 轮</option><option value="2">第 2 轮</option></select></label>
+<button id="next">下一条错失机会的请求</button><button id="reset">回到示例</button>
+</nav>
+<div id="grid"></div>
+<small id="order">编号按当轮发送顺序排列。换配置保留同一个问题，第二轮的问题顺序与第一轮相反。</small>
+<div id="pick" aria-live="polite"></div>
+<div class="row"><h2>排队用了多久</h2><small>虚线为 2000 ms 上限</small></div>
+<p id="info"></p>
+<div id="bars"></div>
+<details><summary>这些时间怎么读？</summary>
+<p>第一行来自请求到达时的预测。接下来三行逐步代入事后才知道的量。先纠正运行中请求还要生成多少步，再改用它们的实际结束时刻，最后把队里确实执行过的请求换成实测服务时长。未执行的请求仍保留原估计。调度优先级始终看原先的估计。</p>
+<p>“不再来新请求”单独做一次回放。冻结每轮决策的时间和每条任务实际占用的轮数，移除后来到达的任务。若需要一条从未执行过的任务的耗时，就显示未知。最后一行是实际排队时间，超时请求到期后就结束等待。只有第一行能用于实时预测。</p>
+</details>
+</section>
+<section>
+<h2>后来有哪些请求先执行了？</h2>
+<p>时间从当前选中请求的到达时刻算起。橙色的请求拿走了它当时能用的执行机会。点击编号可继续查看那条请求。</p>
+<div id="events"></div>
+<div class="summary"><table>
+<thead><tr><th>同题对照</th><th>排队时间</th><th>首字时间</th><th>被超过次数</th><th>错失机会次数</th></tr></thead>
+<tbody id="compare"></tbody></table></div>
+<small>各配置独立启动服务。改变策略后，后续请求看到的队列也会改变。</small>
+</section>
+</main>
+<script>
+"use strict";
+const {turns,repeats,rows,stats}=/*DATA*/;
+const $=id=>document.getElementById(id);
+const field=turns?"policy":"budget";
+const names={"adaptive":"原策略","adaptive-one":"最多超过一次","adaptive-turn":"保护执行机会",640:"640 个位置",8192:"8192 个位置"};
+const ms=v=>v===null?"未知":Math.round(v)+" ms";
+const ids=s=>s?s.split(" ").map(Number):[];
+const cells=xs=>"<tr>"+xs.map(v=>"<td>"+v+"</td>").join("")+"</tr>";
+$("condition").textContent=$("label").textContent=turns?"策略":"KV 预算";
+$("title").textContent=turns?"被超过一次后，要不要保护下一次执行机会？":"同一条请求，为什么实际等得更久？";
+$("intro").textContent=turns?"把 KV 预算固定为 640 个位置，比较三种排队方式。每种都用同一批英文首问，排满两秒才拒绝。":"用同一组中英文首问比较两档 KV 预算。每次请求到达时先试排一次，再用实际调度记录检查误差从哪里来。";
+if(repeats){
+ $("overview").textContent="四组新问题实测";
+ $("intro").textContent="KV 预算固定为 640 个位置，每轮换 72 个新的英文问题。两种策略使用相同的输入、发送顺序和输出上限，按轮次交替运行。";
+ $("order").textContent="编号按当轮发送顺序排列。切换策略保留同一问题，切换轮次后问题也会改变。";
+ for(const t of [3,4])$("trial").add(new Option("第 "+t+" 轮",t));
+}
+for(const item of stats)$("variant").add(new Option(names[item[field]],item[field]));
+$("totals").innerHTML=stats.map(r=>cells([names[r[field]],r.on_time+" / "+r.sent,r.completed,r.queue_expired,r.overtaken,r.displaced,r.displaced_after_skip,r.completed_256,r.visible_tokens])).join("");
+let selected=1;
+const group=()=>rows.filter(s=>String(s[field])===$("variant").value&&s.trial===+$("trial").value);
+function show(){
+ const current=group(),r=current[selected-1];
+ $("next").disabled=!current.some(s=>s.displaced_by);
+ const passes=ids(r.overtaken_by),lost=ids(r.displaced_by);
+ $("grid").innerHTML=current.map(s=>{
+  const outcome=s.expired?"排队超时":s.ttft_ms<=2000?"按时":"首字晚到";
+  return '<button data-id="'+s.index+'" class="'+(s.expired?"expired":s.ttft_ms<=2000?"ok":"late")+'" aria-label="第 '+s.index+' 条 '+outcome+'" aria-pressed="'+(selected===s.index)+'">'+s.index+'</button>';
+ }).join("");
+ $("pick").textContent="第 "+selected+" 条 · 输入 "+r.prompt+"，输出上限 "+r.limit+" token · 被超过 "+passes.length+" 次，错失机会 "+lost.length+" 次 · "+(r.expired?"排队到期，返回 429":"首字 "+ms(r.ttft_ms));
+ $("info").textContent="到达时已有 "+r.active+" 条在执行、"+r.waiting+" 条在队列里。还剩 "+(r.budget-r.used)+" 个 KV 位置，这条需要 "+(r.prompt+r.limit)+" 个。";
+ const metrics=[["最初的预测",r.point_ms],["校正剩余步数",r.active_steps_ms],["校正释放时刻",r.active_release_ms],["校正已知服务时长",r.known_service_ms],["不再来新请求",r.no_future_ms],["实际排队",r.actual_ms]];
+ const scale=Math.max(2200,...metrics.map(pair=>pair[1]||0))*1.03;
+ $("bars").style.setProperty("--limit",200000/scale+"%");
+ $("bars").innerHTML=metrics.map(([label,v],i)=>'<div class="metric"><span>'+label+'</span><div class="track"><i style="width:'+100*(v||0)/scale+'%;background:'+(i===5?(r.expired?"var(--clay)":"var(--teal)"):"var(--blue)")+'"></i></div><b>'+ms(v)+'</b></div>').join("");
+ $("events").innerHTML=passes.length?passes.map(n=>{
+  const s=current[n-1];
+  return '<button data-id="'+n+'" class="'+(lost.includes(n)?"lost":"")+'"><strong>第 '+n+" 条 · 预留 "+(s.prompt+s.limit)+"</strong>+"+ms(s.arrival_ms-r.arrival_ms+s.actual_ms)+" 上卡</button>";
+ }).join(""):"这条请求没有被超过。";
+ $("compare").innerHTML=rows.filter(s=>s.trial===r.trial&&s.index===selected).map(s=>cells([names[s[field]],ms(s.actual_ms),s.expired?"超时":ms(s.ttft_ms),ids(s.overtaken_by).length,ids(s.displaced_by).length])).join("");
+}
+function reset(){
+ $("variant").value=turns?"adaptive":"640";
+ $("trial").value="1";
+ const sample=group().find(s=>s.displaced_by&&s.expired)||group().find(s=>s.displaced_by);
+ selected=turns?(sample?sample.index:1):49;
+ show();
+}
+for(const id of ["events","grid"])$(id).onclick=e=>{
+ const b=e.target.closest("button");if(b){selected=+b.dataset.id;show();$("grid").children[selected-1].focus({preventScroll:true})}
+};
+$("trial").onchange=()=>{if(!repeats)selected=73-selected;show()};
+$("variant").onchange=show;
+$("next").onclick=()=>{
+ const choices=group().filter(s=>s.displaced_by);
+ const next=choices.find(s=>s.index>selected)||choices[0];
+ if(next){selected=next.index;show()}
+};
+$("reset").onclick=reset;
+reset();
+</script></html>

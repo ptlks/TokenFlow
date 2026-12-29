@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include "monitor.hpp"
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/json.hpp>
@@ -43,11 +44,11 @@ class Session : public std::enable_shared_from_this<Session> {
             });
     }
 
-    void output(int status, std::string body, bool last) {
+    void output(int status, std::string body, bool last, bool html = false) {
         if (closed || done) return;
         if (writes.size() >= 64) return close();
         if (!started) {
-            std::string type = status == 200 && !last ? "text/event-stream" : "application/json";
+            std::string type = html ? "text/html" : status == 200 && !last ? "text/event-stream" : "application/json";
             body = "HTTP/1.1 " + std::to_string(status) + (status==200 ? " OK" : " Error") +
                    "\r\nContent-Type: " + type + "; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" + body;
             started = true;
@@ -59,13 +60,33 @@ class Session : public std::enable_shared_from_this<Session> {
 
     void request() {
         auto& req = parser.get();
+        if (req.method()==http::verb::get && req.target()=="/monitor")
+            return output(200,monitor_html,true,true);
         if (req.method()==http::verb::get && req.target()=="/metrics") {
+            auto snapshot = bus.telemetry.snapshot();
+            const auto& live = snapshot.load;
+            auto optional = [](std::optional<double> x) {
+                return x ? json::value(*x) : json::value(nullptr);
+            };
+            int outstanding = std::max(bus.outstanding.load(),live.active);
             json::object stats{
-                {"active",bus.active.load()}, {"reserved",bus.reserved.load()},
-                {"outstanding",bus.outstanding.load()}, {"peak",bus.peak.load()},
+                {"kv_budget",bus.budget}, {"multi_turn",true},
+                {"policy",bus.policy}, {"uptime_ms",now_ms()-bus.started}, {"slots",4},
+                {"admission",bus.admission.name()}, {"max_queue_ms",bus.admission.limit_ms},
+                {"queue_full",bus.queue_full.load()}, {"queue_expired",bus.queue_expired.load()},
+                {"queue_predicted",bus.queue_predicted.load()},
+                {"active",live.active}, {"reserved",live.reserved}, {"positions",live.positions},
+                {"peak_reserved",live.peak_reserved}, {"peak_positions",live.peak_positions},
+                {"outstanding",outstanding}, {"queued",outstanding-live.active}, {"peak",live.peak},
+                {"recent",json::object{{"count",snapshot.count}, {"window",Telemetry::window},
+                    {"max_skips",snapshot.max_skips}, {"wait_p95_ms",optional(snapshot.wait_p95)},
+                    {"service_p95_ms",optional(snapshot.service_p95)},
+                    {"first_token_p95_ms",optional(snapshot.first_token_p95)},
+                    {"tpot_p95_ms",optional(snapshot.tpot_p95)}}},
                 {"completed",bus.completed.load()}, {"cancelled",bus.cancelled.load()},
                 {"rejected",bus.rejected.load()}, {"steps",bus.steps.load()},
                 {"tokens",bus.tokens.load()}, {"bypasses",bus.bypasses.load()},
+                {"reorders",bus.reorders.load()},
                 {"opportunities",bus.opportunities.load()}, {"blocked",bus.blocked.load()},
                 {"calibrated",bus.calibrated.load()}, {"margin",bus.margin.load()}};
             return output(200,json::serialize(stats),true);
@@ -76,21 +97,34 @@ class Session : public std::enable_shared_from_this<Session> {
         try {
             auto body = json::parse(req.body());
             auto& messages = body.at("messages").as_array();
-            if (messages.size()!=1 || messages[0].at("role").as_string()!="user" ||
+            if (messages.size()%2 != 1 || messages.size()>63 ||
                 !body.at("stream").as_bool()) throw std::invalid_argument("format");
-            auto& content = messages[0].at("content").as_string();
-            job->prompt.assign(content.data(),content.size());
+            std::size_t bytes = 0;
+            for (const auto& turn : messages) {
+                auto expected = job->turns.size()%2 == 0 ? "user" : "assistant";
+                const auto& content = turn.at("content").as_string();
+                if (turn.at("role").as_string()!=expected || content.empty() ||
+                    content.find('\0')!=json::string::npos)
+                    throw std::invalid_argument("invalid turn");
+                bytes += content.size();
+                if (bytes>12000) throw std::invalid_argument("messages too large");
+                job->turns.emplace_back(content.data(),content.size());
+            }
             auto limit = body.as_object().contains("max_tokens") ? body.at("max_tokens").as_int64() : 128;
-            if (limit<1 || limit>512 || content.empty() || content.size()>12000 ||
-                job->prompt.find('\0')!=std::string::npos) throw std::invalid_argument("range");
+            if (limit<1 || limit>512) throw std::invalid_argument("range");
             job->limit = int(limit);
+            if (auto options = body.as_object().if_contains("stream_options"); options && !options->is_null()) {
+                if (auto usage = options->as_object().if_contains("include_usage"))
+                    job->include_usage = usage->as_bool();
+            }
         } catch (const std::exception&) {
             ++bus.rejected;
-            return output(400,R"({"error":"expected stream=true, one user message and max_tokens in [1,512]"})",true);
+            return output(400,R"({"error":"expected stream=true, alternating user/assistant ending in user (max 63 messages, 12000 bytes), max_tokens in [1,512] and optional boolean stream_options.include_usage"})",true);
         }
         if (bus.outstanding >= 32) {
             ++bus.rejected;
-            return output(429,R"({"error":"queue full"})",true);
+            ++bus.queue_full;
+            return output(429,R"({"error":"queue full","reason":"queue_full"})",true);
         }
         job->id = ++counter;
         job->arrival = now_ms();
@@ -135,7 +169,7 @@ void serve(Channel& bus,unsigned short port,std::function<void()> engine) {
         });
     };
     accept();
-    std::cout << "Ready http://127.0.0.1:" << port << std::endl;
+    std::clog << "Ready http://127.0.0.1:" << port << std::endl;
     std::exception_ptr failure;
     std::thread worker([&] {
         try { engine(); }

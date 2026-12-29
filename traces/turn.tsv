@@ -1,0 +1,7 @@
+# id arrival prompt max_new estimate early late actual_ticks
+# Two slots and 100 positions. Request 2 doesn't fit until request 1 exits.
+1 0 59 1 20 0 0 20
+2 1 69 1 100 0 0 8
+3 1 39 1 10 0 0 5
+4 1 19 1 2 0 0 2
+5 3 9 1 1 0 0 1

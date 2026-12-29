@@ -103,11 +103,11 @@ int main(int argc, char** argv) try {
     auto vocab = llama_model_get_vocab(model.get());
     std::cout << "ctx=" << llama_n_ctx(ctx) << " per_seq=" << llama_n_ctx_seq(ctx)
               << " slots=" << llama_n_seq_max(ctx) << " batch=" << llama_n_batch(ctx) << '\n';
-    Stream first{0, encode(model.get(), "Answer only with the number: 17 + 25 = ?"), 16};
+    Stream first{0, encode(model.get(), {"Answer only with the number: 17 + 25 = ?"}), 16};
     std::string text;
     for (int repeat = 0; repeat < 20; ++repeat) text += "The city is Beijing. ";
     text += "Which city? Respond with just its name.";
-    Stream second{1, encode(model.get(), text.c_str()), 16};
+    Stream second{1, encode(model.get(), {text}), 16};
     std::vector<Stream> solo1{first}, solo2{second}, pair{first,second}, aborted{first,second}, reused{second};
     run(ctx, vocab, solo1);
     run(ctx, vocab, solo2);

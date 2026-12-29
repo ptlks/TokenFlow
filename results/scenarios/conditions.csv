@@ -1,0 +1,7 @@
+trial,mode,memory_mib,delta_mib,inspect,temperature_c,tpot_p50_ms,tpot_p95_ms,max_lag_ms
+1,risk-shadow,2542,0,False,63,11.912,13.564,0.422
+1,predict,2542,0,False,65,12.206,13.515,0.392
+1,consensus,2542,0,False,67,12.19,13.443,0.325
+2,consensus,2542,0,False,66,12.273,13.163,0.386
+2,predict,2548,6,False,66,12.509,13.33,0.856
+2,risk-shadow,3901,1359,True,69,15.183,22.575,0.191

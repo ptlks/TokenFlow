@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · 请求准入实验</title>
+<style>
+:root{--paper:#f6f7f4;--ink:#182935;--muted:#566671;--line:#d8dfdc;--ok:#02785e;--late:#c58721;--no:#aa4755}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1060px,94%);margin:26px auto 50px}
+header,.row,.legend,.controls,label{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+header{border-bottom:1px solid var(--line);padding-bottom:14px}header strong{font-size:20px;letter-spacing:-.4px}header span{color:var(--ok)}
+h1{font-size:clamp(26px,4vw,38px);margin:24px 0 8px;line-height:1.32}
+h2{font-size:20px;margin:0 0 6px}
+p,small,label{color:var(--muted);font-size:14px}p{margin:5px 0 12px}
+.controls,.legend,label{justify-content:start}.controls{gap:20px;margin:18px 0}
+select,button{padding:7px 10px;color:var(--ink);background:white;font:inherit;border:1px solid #bccaca;border-radius:6px;cursor:pointer}
+input{width:145px;accent-color:var(--ok);cursor:pointer}output{font-weight:650;color:var(--ink);min-width:48px}
+:focus-visible{outline:3px solid #226cb2;outline-offset:2px}
+.panel{background:white;border:1px solid var(--line);padding:20px 24px;border-radius:12px;margin:16px 0}
+.legend{font-size:13px;gap:16px}.legend span:before{display:inline-block;width:11px;height:11px;border-radius:3px;content:"";background:var(--color);margin-right:6px}
+.ok{--color:var(--ok)}.late{--color:var(--late)}.no{--color:var(--no)}
+#bars{margin:22px 0}
+.barline{display:grid;grid-template-columns:96px 1fr 94px;align-items:center;gap:16px;margin:13px 0}
+.bar{display:flex;overflow:hidden;height:36px;border-radius:5px}
+.bar span{display:grid;place-items:center;font-weight:600;font-size:14px;background:var(--color);color:white}
+.bar .late{color:#201608;background:#e6ad48}
+.barline b{text-align:right;font-size:20px}
+table{width:100%;white-space:nowrap;border-collapse:collapse;font-size:14px}
+td,th{padding:9px 8px;text-align:right;border-bottom:1px solid #e7ebe9}
+tr:last-child td{border-bottom:0}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+th{font-weight:500;color:var(--muted);font-size:13px}
+.scroll{overflow:auto}
+.group{display:grid;grid-template-columns:96px 1fr;align-items:center;margin:8px 0;gap:4px}
+.strip{display:grid;grid-template-columns:repeat(72,minmax(0,1fr));gap:2px;padding:3px 0}
+.strip button{background:var(--color);height:23px;min-width:0;border-radius:2px;border:0;padding:0}
+.strip button.chosen{outline:2px solid var(--ink);outline-offset:2px}
+.strip button:hover,.strip button:focus-visible{transform:scaleY(1.22)}
+.plot{min-width:780px;padding:2px 5px 6px 1px}
+#caption{font-size:16px;font-weight:600;margin:15px 0 6px}
+#explain{color:var(--ink);padding:12px 16px;background:#eff5f2;border-radius:6px}
+#coverage{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+#curve{display:block;width:100%;height:232px;cursor:crosshair;color:var(--muted);font:12px system-ui,sans-serif}
+#keys{display:flex;gap:6px 20px;flex-wrap:wrap;font-size:13px;margin:8px 0}
+#keys span{display:flex;align-items:center;gap:6px}
+#keys i{display:inline-block;width:19px;border-top:3px solid var(--c)}
+#keys b{color:var(--c)}
+#reach{font-size:14px;margin:8px 0 0;color:var(--ink)}
+#finding{padding:12px 15px;margin:10px 0;border-left:3px solid #b67919;background:#fcf6e8}
+#window{margin:4px 0 10px}
+@media(max-width:690px){main{margin-top:14px}.panel{padding:14px}.barline{grid-template-columns:72px 1fr 60px;gap:7px;font-size:13px}.barline b{font-size:15px}.bar span{font-size:12px}.controls{gap:10px}header small{font-size:12px}.row{gap:5px}.legend{gap:10px}label{gap:6px}input{width:116px}}
+</style>
+<main>
+<header><strong>TokenFlow <span>/</span> 请求准入实验</strong><small>Qwen2.5 3B · RTX 4070 Laptop · 4 个执行槽</small></header>
+<h1>允许排队两秒，多少人能及时看到回答？</h1>
+<p>每轮用同样的 72 条中英文问题，按固定间隔发送。三组都用 adaptive 排队，只改变何时拒绝新请求。</p>
+<div class="controls">
+<label>每秒请求 <select id="rate"><option value="6">6 条</option><option value="2.75">2.75 条</option></select></label>
+<label>首字目标 <input id="target" type="range" min="250" max="10000" value="2000" step="250"><output id="seconds" for="target"></output></label>
+<button id="reset">恢复 2 秒</button>
+</div>
+<p>拖动滑块只改变统计时采用的首字目标。实测时两种限时策略的排队上限都固定为 2000 毫秒。</p>
+<section class="panel">
+<div class="row"><h2>请求的去向</h2><div class="legend"><span class="ok">按时收到首字</span><span class="late">晚到但完成</span><span class="no">被拒绝</span></div></div>
+<div class="row"><label>输出上限 <select id="cap"><option value="0">全部</option><option value="32">32 token</option><option value="96">96 token</option><option value="256">256 token</option></select></label>
+<small id="denominator"></small></div>
+<p>按请求发出时设定的上限分组，实际回答可能更短。右侧比例的分母包括被拒绝的请求。</p>
+<div id="bars"></div>
+<div class="scroll"><table>
+<thead><tr><th>准入方式</th><th>完成</th><th>其中首字晚到</th><th>首字 P95</th><th>队满拒绝</th><th>超时拒绝</th><th>提前拒绝</th><th>拒绝平均耗时</th></tr></thead>
+<tbody id="summary"></tbody></table></div>
+<p id="explain"></p>
+<small>首字 P95 只统计成功请求。拒绝耗时从客户端发出请求开始计时，直到收到 HTTP 429 和原因。</small>
+<div id="coverage">
+<h2>多等几秒，有多少人能看到回答？</h2>
+<p>横轴是从发送到收到首字的时间。纵轴是此时已经收到首字且最终完成的请求占比。被拒绝的请求始终留在分母里。点图或拖动上面的滑块可以改变首字目标。</p>
+<div id="keys"></div>
+<svg id="curve" role="img" aria-label="各准入模式下，全部发送请求的首字覆盖率"></svg>
+<p id="reach"></p>
+</div>
+</section>
+<section class="panel">
+<div class="row"><h2>同一条请求在三种模式下的结果</h2>
+<label>轮次 <select id="trial"><option value="1">第 1 轮</option><option value="2">第 2 轮</option></select></label></div>
+<p>这里保留当轮全部 72 条请求的发送顺序。点色块或选择编号查看等待时间和拒绝原因。</p>
+<div class="scroll"><div id="strips" class="plot"></div></div>
+<div class="row"><div id="caption"></div><label>编号 <select id="index"></select></label></div>
+<div class="scroll"><table>
+<thead><tr><th>准入方式</th><th>结果</th><th>预测排队</th><th>放行或拒绝前等待</th><th>收到首字</th><th>完成或拒绝</th></tr></thead>
+<tbody id="detail"></tbody></table></div>
+<small>单位为毫秒。横线表示没有这项测量。排队时间不含开始推理到输出首字的耗时。</small>
+</section>
+<section id="audit" class="panel" hidden>
+<h2>如果只记录预测，实际等了多久？</h2>
+<p>另做两轮实验，允许预计超时的请求继续排队，满两秒才拒绝。这里检查能否按时获得执行槽，首字目标滑块不影响这项判断。</p>
+<div id="finding"></div>
+<div class="scroll"><table>
+<thead><tr><th id="which"></th><th>实际获准执行</th><th>实际排队超时</th></tr></thead>
+<tbody id="matrix"></tbody></table></div>
+<small>切换上面的轮次或点击色块，可以查看对应的请求。额外实验有自己的排队顺序，不能把它当成主实验里被拒绝请求的真实等待时间。</small>
+</section>
+<h2>三种模式</h2>
+<p><b>不限时</b> 保留 32 条在途请求上限。<b>到期拒绝</b> 在调度前清除已经等满两秒的请求。<b>预测准入</b> 先在队列副本中模拟已有请求何时释放资源，预计等满两秒时提前拒绝，保留到期检查。三种模式都不打断已经开始生成的请求。</p>
+<p>每条请求要等多久，还取决于前面接下了哪些请求。对于提前拒绝的请求，我们只知道它等了多久才被拒绝。</p>
+</main>
+<script>
+"use strict";
+const runs=/*DATA*/;
+const $=id=>document.getElementById(id);
+const names={off:"不限时",expire:"到期拒绝",predict:"预测准入"};
+const modes=Object.keys(names);
+const reason={queue_full:"队列已满",queue_predicted:"预计超时",queue_expired:"排队超时"};
+const ms=x=>x===null?"—":x.toFixed(1);
+const pct=x=>(100*x).toFixed(1)+"%";
+const kind=r=>r[1]!=="ok"?"no":r[2]<=+$("target").value?"ok":"late";
+const label=r=>reason[r[1]]||(kind(r)==="ok"?"按时":"晚到");
+const data=(m,t=0)=>runs.filter(b=>b.rate===+$("rate").value&&m===b.mode&&(!t||b.trial===t)).flatMap(b=>b.samples);
+const cells=xs=>"<tr>"+xs.map(x=>"<td>"+x+"</td>").join("")+"</tr>";
+function p95(a){
+ const s=a.slice().sort((a,b)=>a-b),t=.95*(s.length-1),i=Math.floor(t);
+ return s[i]+(t-i)*(s[Math.ceil(t)]-s[i]);
+}
+const filtered=m=>data(m).filter(s=>!+$("cap").value||s[0]===+$("cap").value);
+const colors={off:"#5253ac",expire:"#ad530e",predict:"#00765c"};
+const left=43,right=24;
+function coverage(){
+ const svg=$("curve"),w=svg.clientWidth,target=+$("target").value;
+ if(w<=left+right)return;
+ const x=ms=>left+(w-left-right)*ms/10000,y=share=>200-174*share;
+ const text=(px,py,value,anchor="middle")=>'<text x="'+px+'" y="'+py+'" fill="currentColor" text-anchor="'+anchor+'">'+value+'</text>';
+ let chart="",lines="",marks="",keys="";
+ const reach=[];
+ for(const n of [0,25,50,75,100]){
+  chart+='<path stroke="#dee5e2" d="M'+left+' '+y(n/100)+'H'+(w-right)+'"/>'+text(left-7,y(n/100)+4,n+"%","end");
+ }
+ for(let t=0;t<=10;t+=w<560?2:1)chart+=text(x(t*1000),221,t+" s");
+ chart+='<path stroke="#53636b" stroke-dasharray="4 3" d="M'+x(target)+' 22V200"/>';
+ chart+=text(Math.max(left,Math.min(w-right-5,x(target))),14,target/1000+" s");
+ for(const m of modes){
+  const all=filtered(m);
+  const times=all.filter(s=>s[1]==="ok").map(s=>s[2]).sort((a,b)=>a-b);
+  const share=times.filter(t=>t<=target).length/all.length;
+  let path="M"+left+" 200";
+  for(let i=0;i<times.length&&times[i]<=10000;i++)
+   path+="H"+x(times[i]).toFixed(2)+"V"+y((i+1)/all.length).toFixed(2);
+  lines+='<path d="'+path+'H'+(w-right)+'" stroke="'+colors[m]+'" stroke-width="2.25" fill="none"/>';
+  marks+='<circle cx="'+x(target)+'" cy="'+y(share)+'" r="4.5" fill="'+colors[m]+'" stroke="white" stroke-width="1.5"/>';
+  keys+='<span style="--c:'+colors[m]+'"><i></i>'+names[m]+' <b>'+pct(share)+'</b></span>';
+  const half=times[Math.ceil(all.length/2)-1];
+  reach.push(names[m]+(half===undefined?"未达到":" "+(half/1000).toFixed(2)+" 秒"));
+ }
+ svg.innerHTML=chart+lines+marks;
+ $("keys").innerHTML=keys;
+ $("reach").textContent="覆盖一半请求至少要等多久？"+reach.join("，")+"。";
+}
+$("curve").onclick=e=>{
+ const bounds=e.currentTarget.getBoundingClientRect();
+ const fraction=(e.clientX-bounds.left-left)/(bounds.width-left-right);
+ $("target").value=Math.round(fraction*40)*250;
+ show();
+};
+window.addEventListener("resize",coverage);
+function totals(){
+ $("seconds").value=(+$("target").value/1000).toFixed(2)+" 秒";
+ const cap=+$("cap").value;
+ coverage();
+ $("denominator").textContent="合并两轮 · 每种模式 "+filtered("off").length+" 条 · 条形图内为请求数";
+ let bars="",rows="";
+ const counts={};
+ for(const m of modes){
+  const all=filtered(m),ok=all.filter(s=>s[1]==="ok"),no=all.filter(s=>s[1]!=="ok");
+  const good=ok.filter(s=>kind(s)==="ok").length;
+  counts[m]=good;
+  const pieces=[["ok",good],["late",ok.length-good],["no",no.length]].map(([type,n])=>
+   '<span class="'+type+'" style="width:'+100*n/all.length+'%" title="'+n+' 条">'+(n>=8?n:"")+'</span>').join("");
+  bars+='<div class="barline"><span>'+names[m]+'</span><div class="bar" aria-label="按时 '+good+'，晚到 '+(ok.length-good)+'，拒绝 '+no.length+'">'+pieces+'</div><b>'+pct(good/all.length)+'</b></div>';
+  const count=k=>no.filter(r=>r[1]===k).length;
+  rows+=cells([names[m],ok.length,ok.length-good,ok.length?ms(p95(ok.map(s=>s[2])))+" ms":"—",count("queue_full"),count("queue_expired"),count("queue_predicted"),no.length?ms(no.reduce((n,r)=>n+r[3],0)/no.length)+" ms":"—"]);
+ }
+ $("bars").innerHTML=bars;$("summary").innerHTML=rows;
+ const delta=n=>n===0?"数量相同":(n>0?"多 ":"少 ")+Math.abs(n)+" 条";
+ $("explain").textContent=(cap?"输出上限为 "+cap+" token 时，":"")+"预测准入下有 "+counts.predict+" 条请求在目标时间内收到首字并最终完成。与不限时相比"+delta(counts.predict-counts.off)+"，与到期拒绝相比"+delta(counts.predict-counts.expire)+"。";
+}
+function select(){
+ const t=+$("trial").value, i=+$("index").value;
+ $("caption").textContent="第 "+(i+1)+" 条 · 输出上限 "+data("off",t)[i][0]+" token";
+ $("detail").innerHTML=modes.map(m=>{
+  const r=data(m,t)[i];
+  return cells([names[m],label(r),ms(r[4]),ms(r[5]),ms(r[2]),ms(r[3])]);
+ }).join("");
+ document.querySelectorAll(".strip button").forEach(b=>b.classList.toggle("chosen",+b.dataset.i===i));
+ const audit=data("shadow",t);
+ $("audit").hidden=audit.length===0;
+ if(audit.length){
+  const s=audit[i], matrix=[[0,0],[0,0]];
+  for(const r of audit)if(r[4]!==null)matrix[+(r[4]>=2000)][+(r[1]==="queue_expired")]++;
+  $("which").textContent="第 "+t+" 轮 · 每秒 "+$("rate").value+" 条";
+  $("matrix").innerHTML=cells(["预计能放行",...matrix[0]])+cells(["预计超时",...matrix[1]]);
+  const expired=s[1]==="queue_expired";
+  const outcome=expired?"排队到期被拒绝":"获准执行";
+  const correct=(s[4]>=2000)===expired;
+  $("finding").textContent="第 "+(i+1)+" 条"+(s[4]===null?"没有排队预测。":
+    "预计要等 "+ms(s[4])+" ms，实际等了 "+ms(s[5])+" ms 后"+outcome+"。"+
+    (correct?"这次判断正确。":expired?"这是一次漏判。":"如果按预测直接拒绝，这条就被误判了。"));
+ }
+}
+function show(){
+ totals();
+ const t=+$("trial").value;
+ $("strips").innerHTML=modes.map(m=>'<div class="group"><span>'+names[m]+'</span><div class="strip">'+data(m,t).map((s,i)=>{
+  const text=names[m]+" · 第 "+(i+1)+" 条 · "+label(s);
+  return '<button data-i="'+i+'" class="'+kind(s)+'" title="'+text+'" aria-label="'+text+'"></button>';
+ }).join("")+'</div></div>').join("");
+ select();
+}
+$("strips").onclick=e=>{if(e.target.dataset.i!==undefined){$("index").value=e.target.dataset.i;select()}};
+for(let i=0;i<72;i++)$("index").add(new Option(i+1,i));
+$("index").onchange=select;
+$("cap").onchange=totals;
+$("index").value=String(Math.max(0,data("predict",1).findIndex(s=>s[1]==="queue_predicted")));
+for(const id of ["rate","trial","target"])$(id).oninput=show;
+$("reset").onclick=()=>{$("target").value=2000;show()};
+show();
+</script>
+</html>

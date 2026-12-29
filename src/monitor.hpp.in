@@ -1,0 +1,4 @@
+#pragma once
+namespace flow {
+inline constexpr char monitor_html[] = R"TF_MONITOR(@MONITOR_HTML@)TF_MONITOR";
+}

@@ -1,8 +1,9 @@
 """Local HTTP burst check. Run from the TokenFlow root after building."""
 import concurrent.futures
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import http.client
 import json
+import os
 import subprocess
 import sys
 import time
@@ -54,15 +55,19 @@ def stream(index, count, start, instruction="Count from 1 to 100.", limit=64):
 
 
 @contextmanager
-def instance(policy):
+def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None):
     try:
         metrics()
     except ConnectionRefusedError:
         pass
     else:
         raise RuntimeError("benchmark port is busy")
-    with Path("build", f"compare-{policy}.log").open("w") as log:
-        server = subprocess.Popen(["bash","tools/serve.sh",str(PORT),policy],stdout=log,stderr=log)
+    with ExitStack() as files:
+        log = files.enter_context(Path("build", f"compare-{policy}.log").open("w"))
+        output = files.enter_context(trace.open("x")) if trace is not None else log
+        env = dict(os.environ,TOKENFLOW_TRACE="1" if trace is not None else "0")
+        server = subprocess.Popen(["bash","tools/serve.sh",str(PORT),policy,str(budget),
+                                   str(max_queue_ms),admission],stdout=output,stderr=log,env=env)
         try:
             for _ in range(360):
                 if server.poll() is not None:

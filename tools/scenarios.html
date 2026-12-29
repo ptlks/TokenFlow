@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenFlow · 提前拒绝的代价</title>
+<style>
+:root{--ink:#172c36;--gray:#526875;--green:#007362;--red:#b14b22;--line:#d6dedf}
+*{box-sizing:border-box}
+body{margin:0;background:#f6f8f7;color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1064px;margin:auto;padding:24px 22px 60px}
+header,nav,.tools,label,.key,.stat,.subtitle{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,nav,.subtitle{justify-content:space-between}
+header{border-bottom:1px solid var(--line);padding-bottom:14px}
+header b{font-size:20px}header b span{color:var(--green)}
+h1{margin:24px 0 5px;font-size:clamp(26px,4vw,36px);line-height:1.3;letter-spacing:-.5px}
+h2{font-size:20px;margin:0}h2 small{color:var(--green);font-weight:650;margin-right:12px}
+p,small,label,.key{color:var(--gray);font-size:14px}
+p{margin:6px 0 16px}p:last-child{margin-bottom:0}
+section{background:white;border:1px solid var(--line);border-radius:12px;margin-top:16px;padding:22px 26px}
+nav{margin:16px 0}nav b{font-weight:500}
+select,button{background:#fff;color:var(--ink);font:inherit;border:1px solid #b5c2c8;padding:6px 10px;border-radius:6px;cursor:pointer}
+input{accent-color:var(--green);cursor:pointer;width:min(35vw,268px)}
+output{font-weight:700;color:var(--ink);min-width:52px}
+:focus-visible{outline:2px solid #306bc8;outline-offset:3px}
+.tools{background:#f2f6f5;padding:12px;border-radius:8px;gap:8px 16px}
+.stat{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;padding:16px 0}
+.stat div{padding-left:16px;border-left:2px solid var(--line)}
+.stat b{display:block;font-size:28px;line-height:1.3}
+.stat .up{color:var(--green);border-color:var(--green)}
+.stat .down{color:var(--red);border-color:var(--red)}
+.key{gap:6px 20px;margin:6px 0}
+.key span:before{content:"";display:inline-block;border-radius:50%;width:10px;height:10px;margin-right:6px;background:var(--dot)}
+.scroll{overflow-x:auto}
+#buckets{display:grid;min-width:692px;grid-template-columns:repeat(33,1fr);padding:8px 0}
+#buckets button{padding:9px 0 6px;border:0;border-radius:0;background-color:#f2f5f6;font-size:12px;display:flex;align-items:center;flex-direction:column;justify-content:end;gap:4px;cursor:pointer}
+#buckets button.keep{background:#e2eeeb}
+#buckets .boundary{border-left:2px dashed #557c77}
+#buckets button[aria-pressed=true]{box-shadow:inset 0 -3px var(--ink);background:#c8dad9}
+#buckets button:disabled{color:#73828a;cursor:default}
+#buckets i{width:11px;height:11px;border-radius:50%;background:var(--dot)}
+#buckets button:hover:not(:disabled){box-shadow:inset 0 -3px var(--ink)}
+#inspect{background:#f7f9fa;border-left:3px solid #859caa;padding:10px 14px;color:var(--ink);margin:12px 0}
+#inspect p{margin:3px 0;color:inherit}
+table{width:100%;border-collapse:collapse;font-size:14px;white-space:nowrap;margin:6px 0 10px}
+td,th{text-align:right;padding:10px;border-bottom:1px solid #e0e8e6}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+th{color:var(--gray);font-size:13px;font-weight:500}
+td:nth-child(2){font-weight:650;color:var(--green)}
+#finding{border-top:1px solid var(--line);padding-top:12px;color:var(--ink)}
+#warning{background:#fff4e3;border-left:3px solid #ad6023;color:#72401b;padding:10px 14px;font-size:14px}
+details{margin-top:14px}summary{cursor:pointer;color:#23645c;font-size:14px}
+@media(max-width:700px){
+ main{padding:12px 10px 32px}section{padding:15px 13px}.stat{grid-template-columns:repeat(2,1fr);gap:12px}
+ .stat b{font-size:24px}header,nav{gap:6px}h2{font-size:18px}input{width:100px}small,label{font-size:13px}
+ .tools{padding:10px;gap:8px}select,button{padding:4px 6px}
+}
+</style>
+<main>
+<header><b>TokenFlow <span>/</span> 请求准入</b><small>Qwen2.5 3B · RTX 4070 Laptop · 每秒 6 条</small></header>
+<h1>预测要等两秒，该直接拒绝吗？</h1>
+<p>队列里的回答随时可能结束。先用平均长度试排一次，再从历史长度分布中抽样，试排 32 次。看看两种判断发生分歧时，实际是哪种结果。</p>
+<nav><b>同一组 72 个问题，第二轮倒序发送</b>
+<label>查看数据 <select id="trial"><option value="all">合并两轮</option><option value="1">第 1 轮</option><option value="2">第 2 轮</option></select></label></nav>
+<section>
+<h2><small>01</small>如果让这些请求继续等</h2>
+<p>这组只记录预测，真正等满两秒才拒绝。原规则预计要等至少两秒就判为超时。新规则还要求至少指定次数的试排也超时。滑块只重新统计本组结果。</p>
+<div class="tools">
+<label>超时次数 <input id="q" type="range" min="0" max="32" value="24"><output id="value" for="q"></output></label>
+<button id="old">仅原规则</button><button id="reset">恢复 24 次</button>
+<label>输出上限<select id="cap"><option value="0">全部</option><option value="32">32 token</option><option value="96">96 token</option><option value="256">256 token</option></select></label>
+</div>
+<div class="stat" aria-live="polite">
+<div><small>参与判断</small><b id="count"></b></div><div><small>预计超时</small><b id="flag"></b></div>
+<div class="up"><small>误判为超时</small><b id="fp"></b></div><div class="down"><small>实际超时却漏判</small><b id="fn"></b></div>
+</div>
+<div class="subtitle"><b>原规则预计超时的请求</b>
+<div class="key"><span style="--dot:var(--green)">实际获准执行</span><span style="--dot:var(--red)">实际超时</span></div></div>
+<div class="scroll"><div id="buckets"></div></div>
+<small>横轴是 32 次试排中超时的次数，右侧浅绿色区间仍判为超时。每个点是一条请求，点选有数据的列可看实测等待。</small>
+<div id="inspect"></div>
+<p id="finding"></p>
+<p id="control"></p>
+</section>
+<section>
+<h2><small>02</small>真正开启提前拒绝后</h2>
+<p>这三组独立运行。上面的滑块和输出上限不会改变实测数据。每组按时数都要求首字在两秒内到达且最终完成，比例的分母为全部发送次数。</p>
+<p id="warning" hidden></p>
+<div class="scroll"><table>
+<thead><tr><th>策略</th><th>按时数 / 发送数</th><th>按时比例</th><th>完成数</th><th>提前拒绝</th><th>到期拒绝</th><th>队满</th><th>平均拒绝耗时</th><th>长请求等待 P95</th></tr></thead>
+<tbody id="live"></tbody></table></div>
+<small>长请求指输出上限为 256 token 的请求，等待 P95 只统计其中实际完成的请求。到期拒绝组也执行了 32 次试排，未用预测做提前拒绝。</small>
+<p>提前拒绝一条请求，会改变后面所有人看到的队列。第一张图里少误判了几条，不能直接换算成这里多完成了几条。</p>
+<details><summary>查看各组显存、温度和每 token 耗时</summary>
+<div class="scroll"><table><thead><tr><th>轮次与策略</th><th>整卡显存</th><th>温度</th><th>TPOT 中位数</th><th>TPOT P95</th><th>最大起发偏差</th></tr></thead>
+<tbody id="environment"></tbody></table></div>
+<small>显存和温度在预热后、正式发请求前采样，包含其他进程。与首次读数相差超过 512 MiB 时提示复核，不剔除任何记录。每 token 耗时只统计至少生成两个 token 的已完成请求。</small>
+</details>
+</section>
+<section id="retest" hidden>
+<h2><small>03</small>第二轮观测组单独复测</h2>
+<p>保持程序、预热、输入和顺序相同，重新启动一次服务。这两行只看第二轮的 72 条请求，复测没有并入上面的汇总，也不跟随滑块变化。</p>
+<div class="scroll"><table>
+<thead><tr><th>记录</th><th>整卡显存</th><th>TPOT 中位数</th><th>按时数</th><th>完成数</th><th>原规则误判 / 漏判</th><th>24/32 误判 / 漏判</th></tr></thead>
+<tbody id="repeat"></tbody></table></div>
+<small>整卡显存是预热后的单次读数。两次运行的差异还可能受功耗、温度和其他进程影响。</small>
+</section>
+</main>
+<script>
+"use strict";
+const raw=/*DATA*/;
+const $=id=>document.getElementById(id);
+const names={"risk-shadow":"到期拒绝（观测）",predict:"原预测",consensus:"原预测 + 24/32"};
+const ms=x=>x==null?"—":x.toFixed(1)+" ms";
+let selected=null;
+function real(){
+ const trial=$("trial").value;
+ const runs=raw.runs.filter(r=>trial==="all"||String(r.trial)===trial);
+ const flagged=runs.filter(r=>r.inspect);
+ $("warning").hidden=!flagged.length;
+ $("warning").textContent=flagged.map(r=>"第 "+r.trial+" 轮"+names[r.mode]+"组的整卡显存读数与首次相差 "+
+  Math.abs(r.delta_mib)+" MiB。").join("")+"设备负载可能影响组间比较。";
+ $("environment").innerHTML=runs.map(r=>"<tr>"+[r.trial+" · "+names[r.mode],
+  r.memory_mib==null?"—":r.memory_mib+" MiB",r.temperature_c==null?"—":r.temperature_c+" °C",
+  ms(r.tpot_p50_ms),ms(r.tpot_p95_ms),ms(r.max_lag_ms)].map(x=>"<td>"+x+"</td>").join("")+"</tr>").join("");
+ $("live").innerHTML=raw.live.filter(b=>String(b.trial)===trial).map(b=>
+ "<tr>"+[names[b.mode],b.on_time+" / "+b.sent,(100*b.on_time/b.sent).toFixed(1)+"%",b.completed,
+ b.queue_predicted,b.queue_expired,b.queue_full,ms(b.rejection_mean_ms),ms(b.wait_p95_256_ms)].map(x=>"<td>"+x+"</td>").join("")+"</tr>").join("");
+}
+function plot(){
+ const trial=$("trial").value,cap=+$("cap").value,q=+$("q").value;
+ $("value").value=q+" / 32";
+ const all=raw.samples.filter(([t,i,c])=>(trial==="all"||t===+trial)&&(!cap||c===cap));
+ const base=all.filter(s=>s[3]>=2000),flag=base.filter(s=>s[4]>=q);
+ const saved=base.filter(s=>s[4]<q&&!s[6]),missed=base.filter(s=>s[4]<q&&s[6]);
+ $("count").textContent=all.length;
+ $("flag").textContent=flag.length;
+ $("fp").textContent=flag.filter(s=>!s[6]).length;
+ $("fn").textContent=all.filter(s=>s[6]).length-flag.filter(s=>s[6]).length;
+ $("finding").textContent="相对原规则，少误判 "+saved.length+" 条，其中 "+saved.filter(s=>s[7]<=2000).length+
+ " 条还及时收到了首字。同时多漏掉 "+missed.length+" 条实际超时的请求。";
+ let expected=0;
+ for(const t of [1,2]){
+  const pool=base.filter(s=>s[0]===t);
+  if(pool.length)expected+=flag.filter(s=>s[0]===t).length*pool.filter(s=>s[6]).length/pool.length;
+ }
+ $("control").textContent="保留的 "+flag.length+" 条超时判断中，"+flag.filter(s=>s[6]).length+
+ " 条确实超时。若每轮从原规则标出的请求中随机保留相同数量，预计能找到 "+expected.toFixed(2)+" 条。";
+ const bins=Array.from({length:33},(_,i)=>base.filter(s=>s[4]===i));
+ if(selected===null||!bins[selected].length)selected=bins.findIndex(bin=>bin.length);
+ if(selected<0)selected=null;
+ function inspect(){
+  const items=selected===null?[]:bins[selected];
+  $("inspect").innerHTML=items.length?items.map(([t,i,c,p,n,w,expired,first])=>
+    "<p>第 "+t+" 轮第 "+i+" 条 · 上限 "+c+" token · 原估计 "+ms(p)+" · "+n+"/32 次超时 · 实际排队 "+ms(w)+
+    (expired?"，到期被拒绝":"，首字 "+ms(first))+"</p>").join(""):"这组没有被原规则判为超时的请求。";
+  Array.from($("buckets").children).forEach((b,i)=>b.setAttribute("aria-pressed",i===selected));
+ }
+ $("buckets").replaceChildren(...bins.map((bin,i)=>{
+   const b=document.createElement("button");
+   b.className=i===q?"keep boundary":i>q?"keep":"";
+   b.disabled=!bin.length;
+   b.innerHTML=bin.map(s=>'<i style="--dot:var('+(s[6]?"--red":"--green")+')"></i>').join("")+"<span>"+i+"</span>";
+   b.title=i+" 次超时，共 "+bin.length+" 条";
+   b.setAttribute("aria-label",b.title);
+   b.onclick=()=>{selected=i;inspect()};
+   return b;
+ }));
+ inspect();
+}
+$("trial").onchange=()=>{real();plot()};
+$("cap").onchange=plot;
+$("q").oninput=plot;
+$("old").onclick=()=>{$("q").value=0;plot()};
+$("reset").onclick=()=>{$("q").value=24;plot()};
+if(raw.repeat.length){
+ $("retest").hidden=false;
+ $("repeat").innerHTML=["original","repeat"].map((run,i)=>{
+  const [a,b]=raw.repeat.filter(r=>r.run===run);
+  const errors=r=>r.fp+" / "+r.fn;
+  return "<tr>"+[i?"单独复测":"原始记录",a.memory_mib==null?"—":a.memory_mib+" MiB",ms(a.tpot_p50_ms),
+   a.on_time,a.completed,errors(a),errors(b)].map(x=>"<td>"+x+"</td>").join("")+"</tr>";
+ }).join("");
+}
+real();plot();
+</script></html>

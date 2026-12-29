@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>TokenFlow · 实时监控</title>
+<style>
+:root{--ink:#1c2b35;--gray:#54636f;--edge:#d9e2e3;--green:#00765d;--blue:#3255a2;--pale:#b7c9f0}
+*{box-sizing:border-box}
+body{margin:0;background:#f5f7f7;color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1080px,94%);margin:26px auto 42px}
+header,footer,.row,.key{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+header{padding:0 0 14px;border-bottom:1px solid var(--edge)}
+header strong{font-size:21px;letter-spacing:-.4px}
+h1,h2{margin:0}h1{font-size:clamp(26px,4vw,34px);font-weight:650;margin:20px 0 16px}
+h2{font-size:17px}
+#status{display:inline-flex;align-items:center;gap:7px;font-size:14px}
+#status::before{content:"";width:9px;height:9px;border-radius:50%;background:currentColor}
+.online,.green{color:var(--green)}.offline{color:#ac492f}.blue{color:var(--blue)}
+small,p,footer{color:var(--gray);font-size:13px}p{margin:10px 0 0}
+.grid,.tiles{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}
+.tiles{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.panel{border:1px solid var(--edge);border-radius:12px;background:#fff;padding:20px;margin-bottom:16px}
+.tiles strong{display:block;font-size:clamp(21px,3vw,30px);letter-spacing:-.5px;font-weight:620}
+.tiles .panel{padding:14px 18px}
+#history{margin-top:20px;display:block;width:100%;height:156px;overflow:visible}
+.gridline{stroke:#e3e8eb;stroke-dasharray:4 4;vector-effect:non-scaling-stroke}
+polyline{fill:none;stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.key{justify-content:start;gap:14px;font-size:13px}.key span::before{content:"";width:11px;height:9px;background:currentColor;border-radius:2px;display:inline-block;margin-right:6px}
+.meter{width:100%;height:23px;background:#edf1f4;position:relative;border-radius:5px;overflow:hidden;margin:12px 0}
+.meter span{position:absolute;left:0;top:0;height:100%;width:0}
+#reserveBar{background:repeating-linear-gradient(-45deg,var(--pale),var(--pale) 4px,#c6d6f5 4px,#c6d6f5 8px)}
+#usedBar{background:var(--blue)}
+dl{margin:12px 0 0}
+dl div{display:flex;justify-content:space-between;gap:6px;border-bottom:1px solid #edf0f1;padding:7px 0}
+dl div:last-child{border:0}
+dt{color:var(--gray)}dd{margin:0;font-weight:600}
+button{background:white;color:var(--ink);padding:6px 12px;font:inherit;border-radius:6px;border:1px solid var(--edge);cursor:pointer}
+button:hover{border-color:var(--blue)}
+a{color:var(--blue)}
+@media(max-width:770px){.grid{display:block}.tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}.tiles .panel{margin-bottom:0}.panel{padding:15px;margin-bottom:12px}main{margin-top:14px}.tiles strong{font-size:23px}}
+</style>
+<main>
+<header><strong>TokenFlow <span class="green">/</span> <span id="policy">本机服务</span></strong><div class="row"><span id="status" role="status">正在连接</span><button id="pause">暂停刷新</button></div></header>
+<div class="row"><h1>推理服务</h1><span id="gate"></span></div>
+<div class="tiles">
+<div class="panel"><small>正在执行 / 总槽位</small><strong id="active">—</strong></div>
+<div class="panel"><small>等待执行</small><strong class="blue" id="queued">—</strong></div>
+<div class="panel"><small>输出 token / 秒</small><strong class="green" id="rate">—</strong></div>
+<div class="panel"><small>累计完成</small><strong id="completed">—</strong></div>
+</div>
+<div class="grid">
+<section class="panel">
+<div class="row"><h2>并发请求</h2><div class="key"><span class="blue">等待</span><span class="green">执行</span></div></div>
+<div class="row"><small id="ceiling">4 条</small><small id="peak"></small></div>
+<svg id="history" viewBox="0 0 580 160" preserveAspectRatio="none" role="img" aria-label="最近一分钟等待和执行的请求数">
+<path class="gridline" d="M0 0H580M0 40H580M0 80H580M0 120H580M0 160H580"/>
+<polyline id="waiting" stroke="#3255a2"/><polyline id="running" stroke="#00765d"/>
+</svg>
+<div class="row"><small>60 秒前</small><small>现在</small></div>
+</section>
+<section class="panel">
+<div class="row"><h2>KV 缓存位置</h2><small id="budget"></small></div>
+<div class="meter"><span id="reserveBar"></span><span id="usedBar"></span></div>
+<dl>
+<div><dt class="blue">已写入</dt><dd id="positions">—</dd></div>
+<div><dt>已预留，含已写入</dt><dd id="reserved">—</dd></div>
+<div><dt>可继续分配</dt><dd id="free">—</dd></div>
+<div><dt>历史最高预留</dt><dd id="peak_reserved">—</dd></div>
+</dl>
+<p>按序列逻辑位置计数。浅色斜纹代表预留后还没用到的位置。</p>
+</section>
+<section class="panel">
+<div class="row"><h2>服务端延迟 · P95</h2><small id="window">尚无样本</small></div>
+<dl>
+<div><dt>排队</dt><dd id="wait_p95_ms">—</dd></div>
+<div><dt>接收到首次采样出文本 token</dt><dd id="first_token_p95_ms">—</dd></div>
+<div><dt>准入到结束</dt><dd id="service_p95_ms">—</dd></div>
+<div><dt>每个输出 token 的平均间隔</dt><dd id="tpot_p95_ms">—</dd></div>
+</dl>
+<p>只统计已完成请求。浏览器收到首字还需要等待编码和传输。</p>
+</section>
+<section class="panel">
+<div class="row"><h2>调度与请求</h2><small>自启动起累计</small></div>
+<dl>
+<div><dt>未按队首顺序放行</dt><dd id="reorders">—</dd></div>
+<div><dt>其中由 KV 不足触发的回填</dt><dd id="bypasses">—</dd></div>
+<div><dt>拒绝 / 取消</dt><dd id="failures">—</dd></div>
+<div><dt>已生成 token</dt><dd id="tokens">—</dd></div>
+</dl>
+<p id="skips"></p>
+</section>
+</div>
+<section class="panel" id="rejections">
+<div class="row"><h2>拒绝原因</h2><small>按请求计数 · 自启动起累计</small></div>
+<div class="tiles">
+<div><small>队列已满</small><strong id="queue_full">—</strong></div>
+<div><small>预计超时，提前拒绝</small><strong id="queue_predicted">—</strong></div>
+<div><small>实际排队超时</small><strong id="queue_expired">—</strong></div>
+<div><small>参数或长度不合法</small><strong id="invalid">—</strong></div>
+</div>
+<p id="gateNote"></p>
+</section>
+<footer><span id="updated">每秒读取一次本地统计，只保留最近一分钟的曲线。</span><a href="/metrics">查看原始数据</a></footer>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const put=(id,value)=>{$(id).textContent=value};
+let samples=[],paused=false,timer=null,pending=false;
+function status(message,online){
+  put("status",message);
+  $("status").className=online?"online":"offline";
+}
+function draw(x){
+  const last=samples.at(-1);
+  if(last && (x.uptime_ms<=last.uptime_ms || x.uptime_ms-last.uptime_ms>4000 ||
+              x.tokens<last.tokens || x.policy!==last.policy))samples=[];
+  const prev=samples.at(-1);
+  put("rate",prev?((x.tokens-prev.tokens)*1000/(x.uptime_ms-prev.uptime_ms)).toFixed(1):"—");
+  samples.push(x);
+  samples=samples.filter(s=>x.uptime_ms-s.uptime_ms<=60000);
+  const ceiling=Math.max(x.slots,...samples.map(s=>Math.ceil(s.queued/4)*4));
+  function path(key){
+    return samples.map(s=>[580*(1-(x.uptime_ms-s.uptime_ms)/60000),160*(1-s[key]/ceiling)].join(",")).join(" ");
+  }
+  $("waiting").setAttribute("points",path("queued"));
+  $("running").setAttribute("points",path("active"));
+  put("ceiling",ceiling+" 条");
+  put("peak","并发峰值 "+x.peak);
+  put("policy",x.policy);
+  const mode={off:"不限制排队时间",expire:"到期拒绝",predict:"预测准入 + 到期拒绝",shadow:"只记录预测，到期拒绝",
+    "risk-shadow":"记录 32 次试排，到期拒绝",consensus:"预测超时且至少 24/32 次试排超时才提前拒绝"};
+  put("gate",mode[x.admission]+(x.max_queue_ms?" · 排队上限 "+x.max_queue_ms+" ms":""));
+  for(const k of ["queue_full","queue_predicted","queue_expired"])put(k,x[k]);
+  put("invalid",Math.max(0,x.rejected-x.queue_full-x.queue_predicted-x.queue_expired));
+  put("gateNote",x.max_queue_ms?"限时只约束等待执行的时间。已经开始的任务会继续生成。":
+      "最多接收 32 条未完成请求，包括正在执行的请求。");
+  put("active",x.active+" / "+x.slots);
+  put("budget","预算 "+x.kv_budget);
+  put("free",x.kv_budget-x.reserved);
+  $("reserveBar").style.width=100*x.reserved/x.kv_budget+"%";
+  $("usedBar").style.width=100*x.positions/x.kv_budget+"%";
+  for(const k of ["queued","completed","positions","reserved","peak_reserved","reorders","bypasses","tokens"])put(k,x[k]);
+  put("failures",x.rejected+" / "+x.cancelled);
+  const r=x.recent;
+  put("window",r.count?"最近 "+r.count+" 条":"尚无样本");
+  put("skips",r.count?"最近 "+r.count+" 条里，一条请求最多被超过 "+r.max_skips+" 次。":"暂无已完成请求。");
+  for(const k of ["wait_p95_ms","first_token_p95_ms","service_p95_ms","tpot_p95_ms"])
+    put(k,r[k]===null?"—":r[k].toFixed(1)+" ms");
+  put("updated","更新于 "+new Date().toLocaleTimeString()+" · 每秒采样 · 只在当前页面保留曲线");
+  status("已连接",true);
+}
+async function poll(){
+  if(paused||pending)return;
+  pending=true;
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),3000);
+  try{
+    const res=await fetch("/metrics",{cache:"no-store",signal:controller.signal});
+    if(!res.ok)throw Error("metrics");
+    const x=await res.json();
+    if(!paused)draw(x);
+  }catch(e){
+    if(!paused){status("连接中断，显示上次数据",false);put("rate","—");samples=[]}
+  }finally{
+    clearTimeout(timeout);
+    pending=false;
+    if(!paused)timer=setTimeout(poll,1000);
+  }
+}
+$("pause").onclick=()=>{
+  paused=!paused;
+  clearTimeout(timer);
+  put("pause",paused?"继续刷新":"暂停刷新");
+  if(paused)status("已暂停",false);
+  else{samples=[];status("正在连接",false);poll()}
+};
+poll();
+</script>
+</html>

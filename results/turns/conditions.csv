@@ -1,0 +1,7 @@
+trial,mode,memory_mib,delta_mib,inspect,temperature_c,tpot_p50_ms,tpot_p95_ms,max_lag_ms,policy,budget
+1,shadow,2538,0,False,59,11.946,12.601,0.479,adaptive,640
+1,shadow,2538,0,False,65,11.449,12.273,0.311,adaptive-one,640
+1,shadow,2538,0,False,67,11.694,12.882,0.767,adaptive-turn,640
+2,shadow,2538,0,False,66,11.865,12.594,0.389,adaptive-turn,640
+2,shadow,2538,0,False,67,11.595,12.492,0.464,adaptive-one,640
+2,shadow,2538,0,False,66,11.543,12.784,0.367,adaptive,640

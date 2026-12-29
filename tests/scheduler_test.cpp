@@ -1,12 +1,15 @@
 #include "scheduler.hpp"
+#include <algorithm>
 #include <iostream>
 #include <random>
+#include <source_location>
+#include <string>
 #include <stdexcept>
 
 using namespace flow;
 
-void check(bool condition) {
-    if (!condition) throw std::runtime_error("invariant violated");
+void check(bool condition, std::source_location at = std::source_location::current()) {
+    if (!condition) throw std::runtime_error("invariant violated at line "+std::to_string(at.line()));
 }
 
 Scheduler scenario(Policy policy, double late = 70, bool cooldown = false) {
@@ -21,6 +24,10 @@ Scheduler scenario(Policy policy, double late = 70, bool cooldown = false) {
 }
 
 int main() {
+    Scheduler fill({100,4,Policy::guarded});
+    for (Id id=1; id<=4; ++id) fill.submit({id,10,10,0,10,1,10});
+    fill.step(0);
+    check(fill.active().size()==4 && fill.waiting().empty());
     check(scenario(Policy::fcfs).used() == 6144);
     check(scenario(Policy::fit, 90).used() == 7168);
     check(scenario(Policy::guarded, 90).used() == 6144);
@@ -91,15 +98,86 @@ int main() {
         scheduler.step(100);
         check(scheduler.active().front().id == (policy == Policy::sjf ? 2u : 1u));
     }
+    for (int limit : {0, 1, 4}) {
+        Scheduler bounded({100, 4, Policy::bounded, limit});
+        bounded.submit({1,69,1,0,9,0,0});
+        bounded.submit({2,49,1,1,10,0,0});
+        for (Id id=3; id<=12; ++id) bounded.submit({id,9,1,1,1,0,0});
+        bounded.step(1);
+        for (int tick=2; tick<=8; ++tick) {
+            auto active = bounded.active();
+            for (auto req : active) if (req.id != 1) bounded.remove(req.id);
+            bounded.step(tick);
+        }
+        check(bounded.waiting().front().id == 2 && bounded.waiting().front().skips == limit);
+        check(bounded.metrics().bypasses == limit);
+        bounded.remove(1);
+        bounded.step(9);
+        check(bounded.active().front().id == 2);
+    }
+    for (int limit : {0,1,4}) {
+        Scheduler adaptive({100,1,Policy::adaptive,limit,100});
+        adaptive.submit({1,20,20,0,100,0,0});
+        adaptive.submit({2,20,20,1,10,0,0});
+        adaptive.step(2);
+        check(adaptive.active().front().id == (limit ? 2u : 1u));
+        check(adaptive.metrics().reorders == (limit ? 1 : 0));
+        check(adaptive.metrics().bypasses == 0);
+        adaptive.remove(adaptive.active().front().id);
+        adaptive.submit({3,20,20,100,1,0,0});
+        adaptive.step(101);
+        check(adaptive.active().front().id != 3);
+    }
+    Scheduler idle({100,2,Policy::adaptive});
+    idle.submit({1,20,20,0,100,0,0});
+    idle.submit({2,20,20,0,10,0,0});
+    idle.step(0);
+    check(idle.active().size()==2 && idle.metrics().reorders==0);
     std::mt19937 rng(2026);
-    for (auto policy : {Policy::fcfs, Policy::sjf, Policy::hrrn, Policy::fit, Policy::guarded}) {
+    // On any pass after the first, an older job that fits right now must
+    // still fit after the new job, unless an even earlier one wins first.
+    for (int slots : {1,2,4}) {
+        Config cfg{100,slots,Policy::adaptive};
+        cfg.protect_ready = true;
+        Scheduler turn(cfg);
+        for (Id tick=1; tick<=3000; ++tick) {
+            if (!turn.active().empty()) turn.remove(turn.active()[rng()%turn.active().size()].id);
+            if (turn.waiting().size()<20)
+                for (Id k=0;k<3;++k)
+                    turn.submit({3*tick+k,1+int(rng()%95),1,double(tick),1+double(rng()%100),0,0});
+            auto before = turn.waiting();
+            int free = cfg.capacity-turn.used();
+            auto running = turn.active().size();
+            turn.step(tick);
+            check(!turn.active().empty() && turn.used()<=cfg.capacity && int(turn.active().size())<=slots);
+            for (auto pos=running;pos<turn.active().size();++pos) {
+                auto& winner = turn.active()[pos];
+                auto chosen = std::ranges::find(before,winner.id,&Request::id);
+                check(chosen!=before.end() && winner.skips<=4);
+                for (auto it=before.begin();it!=chosen;++it) {
+                    if (it->skips && it->reserve()<=free) {
+                        check(int(pos)+1<slots);
+                        check(it->reserve()<=free-winner.reserve());
+                    }
+                    ++it->skips;
+                }
+                free-=winner.reserve();
+                before.erase(chosen);
+            }
+        }
+    }
+    for (auto policy : {Policy::fcfs, Policy::sjf, Policy::hrrn, Policy::fit, Policy::guarded, Policy::bounded, Policy::adaptive}) {
         Scheduler scheduler({100, 4, policy});
         for (Id tick = 1; tick <= 2000; ++tick) {
             if (!scheduler.active().empty()) scheduler.remove(scheduler.active()[rng()%scheduler.active().size()].id);
             scheduler.submit({tick, 1 + int(rng()%80), 20, double(tick), 10, 5, 15});
             scheduler.step(tick);
             check(scheduler.used() <= 100 && scheduler.active().size() <= 4);
+            if (policy == Policy::bounded || policy == Policy::guarded || policy == Policy::adaptive) {
+                for (const auto& req : scheduler.active()) check(req.skips <= 4);
+                for (const auto& req : scheduler.waiting()) check(req.skips <= 4);
+            }
         }
     }
-    std::cout << "Scheduling scenarios and 10000 randomized steps passed\n";
+    std::cout << "Scheduling scenarios and 23000 randomized steps passed\n";
 }

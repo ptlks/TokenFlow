@@ -56,6 +56,7 @@ void Scheduler::update(Id id, double early) {
 }
 
 void Scheduler::admit(std::size_t index) {
+    if (index) ++stats.reorders;
     if (protected_head == queue[index].id) protected_head = 0;
     if (queue[index].id == head) close_record();
     for (std::size_t pos = 0; pos < index; ++pos) ++queue[pos].skips;
@@ -79,6 +80,73 @@ bool Scheduler::safe(const Request& candidate) const {
         }
     }
     return false;
+}
+
+std::size_t Scheduler::adaptive_choice(double now, int free) const {
+    const auto& first = queue.front();
+    const bool stuck = first.reserve() > free;
+    const int available = config.slots - int(running.size());
+    const double load = std::max(0, int(queue.size()) - available) / double(queue.size());
+    std::size_t choice = stuck ? queue.size() : 0;
+    if (!stuck && load == 0) return choice;
+    double best = stuck ? -INFINITY : 0;
+    double debt = 0;
+    int preserve = 0;
+    // A candidate crosses every earlier request. The most delayed of them
+    // sets the required gain, and any protected request stops the scan.
+    for (std::size_t i=1; i<queue.size(); ++i) {
+        const auto& prior = queue[i-1];
+        double waited = std::max(0.0, now-prior.arrival);
+        if (prior.skips >= config.skip_limit || waited >= config.wait_limit) break;
+        // After a pass, don't take a runnable predecessor's last opportunity.
+        // The largest reservation suffices to keep each individually feasible.
+        // We don't reserve their sum or withhold KV while none of them fit.
+        if (config.protect_ready && prior.skips>0 && prior.reserve()<=free) {
+            if (available==1) break;
+            preserve = std::max(preserve,prior.reserve());
+        }
+        debt = std::max({debt, waited/config.wait_limit, double(prior.skips)/config.skip_limit});
+        const auto& candidate = queue[i];
+        if (candidate.reserve() > free-preserve) continue;
+        double gain = 1 - candidate.estimate/first.estimate;
+        // When the head cannot fit, prefer the earliest feasible request at
+        // low load. Otherwise require a positive net gain over FCFS.
+        double score = load*gain - debt;
+        if (score > best) {
+            best = score;
+            choice = i;
+        }
+    }
+    return choice;
+}
+
+std::size_t Scheduler::choose(double now, int free) const {
+    auto policy = config.policy;
+    if (policy == Policy::adaptive) return adaptive_choice(now,free);
+    if (policy != Policy::sjf && policy != Policy::hrrn && queue.front().reserve() <= free)
+        return 0;
+    if (policy == Policy::fcfs) return queue.size();
+
+    std::size_t choice = queue.size();
+    double best = -INFINITY;
+    for (std::size_t pos = 0; pos < queue.size(); ++pos) {
+        const auto& req = queue[pos];
+        // Every earlier request would gain one skip, not just the head.
+        if ((policy == Policy::guarded || policy == Policy::bounded) && pos > 0) {
+            const auto& prior = queue[pos - 1];
+            if (prior.skips >= config.skip_limit) break;
+            if (policy == Policy::guarded &&
+                (pos > 16 || now - prior.arrival >= config.wait_limit)) break;
+        }
+        if (req.reserve() > free || (policy == Policy::guarded && !safe(req))) continue;
+        if (policy == Policy::fit || policy == Policy::bounded) return pos;
+        double score = policy == Policy::sjf ? -req.estimate : (now - req.arrival) / req.estimate;
+        if (score > best) {
+            best = score;
+            choice = pos;
+        }
+    }
+    return choice;
 }
 
 void Scheduler::step(double now) {
@@ -106,29 +174,7 @@ void Scheduler::step(double now) {
                 protect_next = false;
             }
         }
-        auto policy = config.policy;
-        if (policy == Policy::fcfs && stuck) return;
-        if (!stuck && policy != Policy::sjf && policy != Policy::hrrn) {
-            admit(0);
-            continue;
-        }
-        std::size_t choice = queue.size();
-        double best = -INFINITY;
-        for (std::size_t pos = 0; pos < queue.size(); ++pos) {
-            const auto& req = queue[pos];
-            if (policy == Policy::guarded && pos > 0) {
-                const auto& prior = queue[pos - 1];
-                if (pos > 16 || prior.skips >= config.skip_limit ||
-                    now - prior.arrival >= config.wait_limit) break;
-            }
-            if (req.reserve() > free || (policy == Policy::guarded && !safe(req))) continue;
-            double score = policy == Policy::sjf ? -req.estimate : (now - req.arrival) / req.estimate;
-            if (score > best) {
-                best = score;
-                choice = pos;
-            }
-            if (policy == Policy::fit) break;
-        }
+        auto choice = choose(now, free);
         if (choice == queue.size()) return;
         if (choice && stuck && !head) {
             head = queue.front().id;
@@ -136,7 +182,9 @@ void Scheduler::step(double now) {
         }
         if (choice && stuck) ++stats.bypasses;
         admit(choice);
-        if (policy == Policy::guarded) return;
+        // Guarded admits at most one backfill per decode round. Ordinary
+        // head admissions can still fill all the available slots.
+        if (stuck && config.policy == Policy::guarded) return;
     }
 }
 }

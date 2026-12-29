@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · 回填对照实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f7;color:#192f42;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1080px;margin:auto;padding:30px 18px}header,section{margin-bottom:20px}
+section{border:1px solid #dce2e7;border-radius:14px;background:white;padding:22px}
+h1,h2,p{margin:0 0 9px}h1{font-size:clamp(24px,4vw,34px)}h2{font-size:19px}p,small{color:#54697b}strong{color:#08756d}
+.flex{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+select{color:inherit;font:inherit;padding:5px 9px;background:white;border:1px solid #ccd7df;border-radius:7px}
+.scroll{overflow-x:auto}table{width:100%;white-space:nowrap;border-collapse:collapse}td,th{padding:10px;text-align:right;border-bottom:1px solid #edf0f2}
+th{font-size:13px;color:#536578}td:first-child,th:first-child{text-align:left}tr.selected{background:#ecf8f5}
+#bars{display:grid;grid-template-columns:repeat(24,1fr);height:222px;margin:10px 0 5px}
+button{font:inherit;color:inherit;cursor:pointer;background:none;border:none;padding:0;min-width:0}
+.track{height:190px;position:relative;display:block;background:linear-gradient(transparent 49.65%,#9daebb 49.65% 50.35%,transparent 50.35%)}
+button:hover,button[aria-pressed=true]{background:#edf1f4;font-weight:bold}
+i{display:block;position:absolute;left:16%;width:68%;background:#08796c}
+.late{color:#ae431f}.fast{color:#08796c}.detail{border-left:3px solid #193f58;padding:10px 13px;background:#f5f8fa;margin:10px 0}
+@media(max-width:640px){main{padding:16px 8px}section{padding:13px}#bars{font-size:10px}button:nth-child(even) span:last-child{visibility:hidden}}
+</style>
+<main>
+<header><strong>TokenFlow　/　调度实验 02</strong>
+<h1>插队以后，谁多等了几秒？</h1>
+<p>Qwen2.5-3B　·　RTX 4070 Laptop　·　4 个执行槽　·　320 个逻辑 KV 位置</p></header>
+<section>
+<div class="flex"><h2>五种排队方式</h2>
+<select id="scope" aria-label="汇总范围"><option value="0">合并两轮</option><option value="1">第一轮</option><option value="2">第二轮</option></select></div>
+<div class="scroll"><table><thead><tr><th>策略</th><th>平均完成 / 秒</th><th>首字 P95</th><th>首字 P99</th><th>Token/s</th><th>回填次数</th><th>最多被超越</th></tr></thead><tbody></tbody></table></div>
+<p id="note"></p>
+<small>每轮使用同一组 120 个首问。前四种策略按正序、逆序各跑一轮，bounded 单独补测两轮。P95 表示 95% 的请求在这个时间内看到首字，P99 对个别慢请求很敏感。</small>
+</section>
+<section>
+<div class="flex"><h2>同一问题，首字比先来先服务晚了多久？</h2>
+<div>
+<select id="policy" aria-label="调度策略"><option value="fit">fit</option><option value="bounded">bounded</option><option value="guarded">guarded</option><option value="cooldown">cooldown</option></select>
+<select id="run" aria-label="轮次"><option value="1">第一轮</option><option value="2">第二轮</option></select>
+<select id="batch" aria-label="批次"></select></div></div>
+<p id="explain"></p>
+<div class="flex"><small>每根柱子代表一个问题，点击看详情。</small><div><b class="late">↑ 更晚</b>　<b class="fast">↓ 更早</b></div></div>
+<div id="bars"></div><div class="detail" id="detail" aria-live="polite"></div>
+<small>横轴按计划发送顺序编号，每隔 5 ms 发一个请求。柱高按全图统一比例绘制。实际到达时刻和输出长度会有波动，时间差不全来自调度。</small>
+</section>
+<p>这里人为收紧了调度器的预算，模型仍分配 8192 个 KV 位置。每条最多生成 48 个 Token。首字指客户端读到第一段非空内容，完成指收到流结束标记。</p>
+</main>
+<script>
+const summary=__SUMMARY__, points=__POINTS__;
+const el=id=>document.getElementById(id), val=id=>el(id).value;
+const names={fcfs:'先来先服务',fit:'能放就放',guarded:'预估后回填',cooldown:'误判后冷却',bounded:'最多被超 4 次'};
+const explain={
+ bounded:'只给 fit 加一条限制。任何请求被超过 4 次后，后来的请求就不能再越过它。已在运行的请求继续执行。',
+ fit:'队首放不下时，找到后面第一个能放下的请求就让它先跑。',
+ guarded:'根据预计释放时间和所需空间决定是否回填。请求被超过 4 次或已等满 2 秒后，不再允许新请求越过它。',
+ cooldown:'沿用 guarded 的规则。如果回填带来的额外阻塞占观察轮数至少四分之一，下一次遇到回填机会时会更保守。'
+};
+const sec=ms=>(ms/1000).toFixed(2)+' s';
+const delta=(key,n)=>points[key][n][4]-points[key[0]+'-fcfs'][n][4];
+const scale=Math.max(1,...Object.keys(points).flatMap(k=>points[k].map((_,n)=>Math.abs(delta(k,n)))));
+for(let b=0;b<5;b++)el('batch').add(new Option('第 '+(b+1)+' 批',b));
+let chosen=0;
+function table(){
+ const rows=summary.filter(r=>r.run===Number(val('scope')));
+ document.querySelector('tbody').innerHTML=rows.map(r=>'<tr class="'+(r.policy===val('policy')?'selected':'')+'">'+
+ [r.policy+' · '+names[r.policy],sec(r.mean_e2e_ms),sec(r.p95_ttft_ms),sec(r.p99_ttft_ms),r.tokens_s.toFixed(1),r.bypasses,r.max_skips].map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('');
+ el('note').textContent='每种策略 '+rows[0].n+' 条请求。回填次数按整组累加，最多被超越统计单个请求被后来的请求抢先执行的次数。';
+}
+function chart(){
+ table();
+ const p=val('policy'),key=val('run')+'-'+p,start=+val('batch')*24;
+ el('explain').textContent=explain[p];
+ el('bars').replaceChildren();
+ function select(n){
+  chosen=n;
+  const [prompt,tokens,skips,wait,first]=points[key][n],base=points[val('run')+'-fcfs'][n],d=delta(key,n);
+  el('detail').textContent='#'+(n+1)+'　输入 '+prompt+' Token，预留 '+(prompt+48)+' 个位置。首字从 '+sec(base[4])+' 变为 '+sec(first)+'（'+(d>0?'晚':d<0?'早':'相差 ')+Math.abs(d)+' ms）。在 '+p+' 下排队 '+sec(wait)+'，被超过 '+skips+' 次。两次分别输出 '+base[1]+' 和 '+tokens+' 个 Token。';
+  Array.from(el('bars').children).forEach((btn,i)=>btn.setAttribute('aria-pressed',String(i===n-start)));
+ }
+ for(let n=start;n<start+24;n++){
+  const d=delta(key,n),btn=document.createElement('button');
+  btn.innerHTML='<span class="track"><i style="height:'+Math.max(.5,48*Math.abs(d)/scale)+'%;'+(d>0?'bottom:50%;background:#c4512a':'top:50%')+'"></i></span><span>'+(n+1)+'</span>';
+  btn.title='#'+(n+1)+'　'+d+' ms';btn.setAttribute('aria-label',btn.title);
+  btn.onclick=()=>select(n);el('bars').append(btn);
+ }
+ select(start+chosen%24);
+}
+chosen=points['1-fit'].reduce((best,_,n)=>delta('1-fit',n)>delta('1-fit',best)?n:best,0);
+el('batch').value=Math.floor(chosen/24);
+el('scope').onchange=table;
+for(const id of ['policy','run','batch'])el(id).onchange=chart;
+chart();
+</script></html>

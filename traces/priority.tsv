@@ -1,0 +1,7 @@
+# id arrival prompt max_new estimate early late actual_ticks
+# All five fit individually. With one slot, a burst of short jobs follows job 1.
+1 0 64 256 20 12 25 20
+2 0 64 32 2 1 3 2
+3 0 64 32 2 1 3 2
+4 0 64 32 2 1 3 2
+5 0 64 32 2 1 3 2

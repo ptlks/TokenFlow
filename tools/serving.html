@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenFlow · 单卡推理服务对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;color:#132f43;background:#f2f5f6;font-variant-numeric:tabular-nums}
+main{max-width:1060px;margin:auto;padding:36px 20px}
+header,section{margin-bottom:18px}
+h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.03em;margin:5px 0}
+h2{font-size:19px;margin:0}
+p{margin:.55em 0;color:#526878}
+section{border:1px solid #dbe4e7;background:white;padding:22px;border-radius:14px}
+strong{color:#00766a}
+.flex{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+select{padding:6px 10px;font:inherit;color:inherit;border:1px solid #b7cbd4;border-radius:6px;background:white}
+.legend{display:flex;gap:22px;flex-wrap:wrap;font-weight:600;font-size:14px;margin:14px 0}
+.native{color:#375bab}.fcfs{color:#00786a}
+#grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.card{padding:12px 16px;background:#f6f8fb;border-radius:9px}
+.line{display:grid;grid-template-columns:1fr 88px;align-items:center;gap:10px;margin:4px 0;text-align:right}
+.bar{height:10px;background:currentColor;border-radius:2px}
+#chart{margin:16px 0 0;display:flex;align-items:flex-end;height:196px;border-bottom:1px solid #98acb6;background:repeating-linear-gradient(to top,#e8eef2 0px,#e8eef2 1px,transparent 1px,transparent 49px)}
+button{min-width:0;flex:1;cursor:pointer;height:100%;padding:0 3px;border:none;display:flex;justify-content:center;align-items:flex-end;gap:2px;background:transparent}
+button:hover,button[aria-pressed=true]{background:#dfebee}
+button i{width:38%;max-width:22px;background:currentColor;min-height:2px}
+#labels{display:flex;margin-bottom:10px}#labels span{flex:1;text-align:center;font-size:12px}
+#detail{padding:10px 12px;border-left:3px solid #2c6c85;background:#f1f6f8}
+small{color:#516775}
+@media(max-width:650px){main{padding:16px 9px}#grid{grid-template-columns:1fr;gap:8px}section{padding:14px}button{padding:0 1px;gap:1px}#labels span{font-size:10px}#labels.many span:nth-child(even){color:transparent}}
+</style>
+<main>
+<header>
+<strong>TokenFlow　/　单卡实测</strong>
+<h1>相同的问题，两个推理服务</h1>
+<p>RTX 4070 Laptop　·　Qwen2.5-3B-Instruct Q4_K_M　·　4 个执行槽　·　单条最多生成 48 个 Token</p>
+</header>
+<section>
+<div class="flex"><h2>从发出请求到看到回答</h2><div>
+<select id="scope" aria-label="统计轮次"><option value="0">合并两轮</option><option value="1">第一轮</option><option value="2">第二轮</option></select>
+<select id="width" aria-label="每批请求数"><option value="24">每批 24 条</option><option value="8">每批 8 条</option></select>
+</div></div>
+<div class="legend"><span class="native">■　llama-server</span><span class="fcfs">■　TokenFlow · FCFS</span></div>
+<div id="grid"></div>
+<p id="note"></p>
+<small>两边均用 llama.cpp b13689。采样步数包含结束标记。首字取第一段非空输出，完成取 [DONE]。P95 表示至少 95% 的观测不超过该耗时。</small>
+</section>
+<section>
+<div class="flex"><h2>逐条查看同一批请求</h2><div>
+<select id="run" aria-label="回放轮次"><option value="1">第一轮</option><option value="2">第二轮</option></select>
+<select id="batch" aria-label="批次"></select>
+<select id="metric" aria-label="延迟指标"><option value="0">首字延迟</option><option value="1">完成时间</option></select>
+</div></div>
+<p>每隔 5 毫秒计划发送一条。点击柱子可看该问题的输入长度、延迟及采样步数。</p>
+<div id="chart"></div><div id="labels"></div>
+<div id="detail" aria-live="polite"></div>
+</section>
+<p>种子固定，120 个首问重复回放两轮。服务的请求处理、分批和采样路径存在差异，结果反映整个服务的表现。不能据此单独推断某种调度算法的收益。</p>
+</main>
+<script>
+const summary=__SUMMARY__, points=__POINTS__;
+const el=id=>document.getElementById(id), val=id=>Number(el(id).value);
+const engines=['native','fcfs'];
+const metrics=[
+ ['ttft_p95_ms','首字 P95 · 越短越好',' ms'],
+ ['e2e_p95_ms','完成 P95 · 越短越好',' ms'],
+ ['req_s','请求吞吐 · 越高越好',' 条/s'],
+ ['sampled_s','采样吞吐 · 越高越好',' 步/s']
+];
+function overview(){
+ const rows=summary.filter(r=>r.run===val('scope')&&r.width===val('width'));
+ el('grid').innerHTML=metrics.map(([k,title,unit])=>{
+   const max=Math.max(...rows.map(r=>r[k]));
+   return '<div class="card">'+title+rows.map(r=>'<div class="line '+r.engine+'"><div class="bar" style="width:'+r[k]*100/max+'%"></div><b>'+r[k].toFixed(unit===' ms'?0:2)+unit+'</b></div>').join('')+'</div>';
+ }).join('');
+ el('note').textContent='每边 '+rows[0].n+' 条计分请求。llama-server 与 TokenFlow 分别采样 '+rows[0].sampled+' 和 '+rows[1].sampled+' 步。';
+}
+function plot(){
+ const w=val('width'), start=w*val('batch'), metric=val('metric');
+ const arrays=engines.map(name=>points[val('run')+'-'+name+'-'+w].slice(start,start+w));
+ const max=Math.max(...arrays.flat().map(s=>s[metric]));
+ el('chart').replaceChildren();el('labels').replaceChildren();
+ el('labels').className=w===24?'many':'';
+ function show(i){
+  const [a,b]=arrays.map(group=>group[i]);
+  el('detail').textContent='#'+(start+i+1)+'　输入 '+a[2]+' Token　｜　llama-server '+a[metric]+' ms（'+a[3]+' 步）　｜　TokenFlow '+b[metric]+' ms（'+b[3]+' 步）';
+  [...el('chart').children].forEach((button,j)=>button.setAttribute('aria-pressed',String(j===i)));
+ }
+ for(let i=0;i<w;i++){
+  const btn=document.createElement('button'), label=document.createElement('span');
+  label.textContent=start+i+1;btn.setAttribute('aria-label','查看第 '+label.textContent+' 条');
+  btn.innerHTML=engines.map((name,j)=>'<i class="'+name+'" style="height:'+arrays[j][i][metric]*98/max+'%"></i>').join('');
+  btn.onclick=()=>show(i);el('chart').append(btn);el('labels').append(label);
+ }
+ show(w-1);
+}
+function refresh(){
+ el('batch').replaceChildren();
+ for(let i=0;i<120/val('width');i++)el('batch').add(new Option('第 '+(i+1)+' 批',i));
+ overview();plot();
+}
+el('scope').onchange=overview;el('width').onchange=refresh;
+for(const id of ['batch','metric','run'])el(id).onchange=plot;
+refresh();
+</script>
+</html>

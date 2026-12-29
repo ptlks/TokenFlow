@@ -4,7 +4,7 @@
 
 namespace flow {
 using Id = std::uint64_t;
-enum class Policy { fcfs, sjf, hrrn, fit, guarded };
+enum class Policy { fcfs, sjf, hrrn, fit, guarded, bounded, adaptive };
 
 struct Request {
     Id id;
@@ -26,11 +26,14 @@ struct Config {
     double wait_limit = 2000;
     bool feedback = true;
     bool cooldown = false;
+    bool use_length_history = true;
+    bool protect_ready = false;
 };
 
 struct Stats {
     int opportunities = 0;
     int bypasses = 0;
+    int reorders = 0;
     int blocked_rounds = 0;
     int observed_rounds = 0;
     double margin = 0.2;
@@ -49,6 +52,8 @@ class Scheduler {
     void close_record();
     void admit(std::size_t index);
     bool safe(const Request& candidate) const;
+    std::size_t choose(double now, int free) const;
+    std::size_t adaptive_choice(double now, int free) const;
 public:
     explicit Scheduler(Config cfg);
     void submit(Request request);

@@ -18,11 +18,21 @@ auto own(Object* object) {
     return std::unique_ptr<Object, decltype(Destroy)>(object, Destroy);
 }
 
-inline Tokens encode(const llama_model* model, const char* input) {
-    llama_chat_message message{"user", input};
+inline Tokens encode(const llama_model* model, const std::vector<std::string>& turns) {
+    std::vector<llama_chat_message> messages;
+    for (const auto& turn : turns)
+        messages.push_back({messages.size()%2 == 0 ? "user" : "assistant", turn.c_str()});
     auto tmpl = llama_model_chat_template(model, nullptr);
     std::string formatted(16384, '\0');
-    int bytes = llama_chat_apply_template(tmpl, &message, 1, true, formatted.data(), formatted.size());
+    auto apply = [&] {
+        return llama_chat_apply_template(tmpl, messages.data(), messages.size(), true,
+                                         formatted.data(), formatted.size());
+    };
+    int bytes = apply();
+    if (bytes > int(formatted.size())) {
+        formatted.resize(bytes + 1);
+        bytes = apply();
+    }
     if (bytes <= 0 || bytes > int(formatted.size())) throw std::runtime_error("template failure");
     Tokens tokens(bytes + 16);
     int count = llama_tokenize(llama_model_get_vocab(model), formatted.data(), bytes,

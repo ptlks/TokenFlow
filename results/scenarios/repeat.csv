@@ -1,0 +1,5 @@
+run,trial,mode,memory_mib,delta_mib,inspect,temperature_c,tpot_p50_ms,tpot_p95_ms,max_lag_ms,completed,on_time,quorum,n,missing,tp,fp,fn,tn,timely_fp,precision,recall,errors,random_expected_tp
+original,2,risk-shadow,3901,1359,True,69,15.183,22.575,0.191,34,30,0,72,0,21,19,17,15,15,0.525,0.553,36,21.0
+original,2,risk-shadow,3901,1359,True,69,15.183,22.575,0.191,34,30,24,72,0,16,12,22,22,9,0.571,0.421,34,14.7
+repeat,2,risk-shadow,2542,0,False,63,12.043,12.631,0.334,45,42,0,72,0,15,9,12,36,9,0.625,0.556,21,15.0
+repeat,2,risk-shadow,2542,0,False,63,12.043,12.631,0.334,45,42,24,72,0,8,7,19,38,7,0.533,0.296,26,9.375

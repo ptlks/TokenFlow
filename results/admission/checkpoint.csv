@@ -1,0 +1,7 @@
+trial,at,total,mean_review_ms,cutoff_ms,n,missing,predicted_expired,actual_expired,tp,fp,fn,tn,precision,recall,false_positive_rate,corrected,regressed
+1,arrival,48,1005.835,2000,37,0,10,11,7,3,4,23,0.7,0.636,0.115,,
+1,halfway,48,1005.835,2000,37,0,14,11,7,7,4,19,0.5,0.636,0.269,4,8
+2,arrival,48,1006.428,2000,32,0,18,17,13,5,4,10,0.722,0.765,0.333,,
+2,halfway,48,1006.428,2000,32,0,15,17,11,4,6,11,0.733,0.647,0.267,4,5
+all,arrival,96,1006.11,2000,69,0,28,28,20,8,8,33,0.714,0.714,0.195,,
+all,halfway,96,1006.11,2000,69,0,29,28,18,11,10,30,0.621,0.643,0.268,8,13
