@@ -16,6 +16,23 @@ SOURCE=ROOT/"results/width"
 
 
 class Width(unittest.TestCase):
+    def test_completion_bounds(self):
+        first=dict(index=2,sent_ms=100.,wait_ms=20.,service_ms=40.,e2e_ms=65.)
+        follow=dict(sent_ms=120.,wait_ms=10.,service_ms=60.,e2e_ms=78.,reused=0)
+        bounds=report.followup_window(first,follow)
+        self.assertEqual(bounds["admit_order"],"before")
+        self.assertAlmostEqual(bounds["admit_gap_min_ms"],-35.4)
+        self.assertAlmostEqual(bounds["admit_gap_max_ms"],-21.6)
+        follow["reused"]=64
+        with self.assertRaisesRegex(ValueError,"reuse before"):
+            report.followup_window(first,follow)
+        follow["sent_ms"]=150.
+        self.assertEqual(report.followup_window(first,follow)["admit_order"],"uncertain")
+        # The client sent this follow-up before receiving the first reply,
+        # but the queue held it past the latest possible server completion.
+        follow.update(wait_ms=20.,e2e_ms=88.)
+        self.assertEqual(report.followup_window(first,follow)["admit_order"],"after")
+
     def test_pairing_and_progress(self):
         def load(trial,slots):
             return json.loads((SOURCE/name(trial,f"slots{slots}",6.)).read_text(encoding="utf8"))
@@ -59,6 +76,9 @@ class Width(unittest.TestCase):
             group=[r for r in rows if r["slots"]==n and r["trial"] in trials]
             self.assertEqual(stat["n"],48*len(trials))
             self.assertEqual(stat["followups"],24*len(trials))
+            self.assertEqual(stat["followups"],stat["admitted_before"]+stat["admitted_after"]+
+                             stat["order_uncertain"])
+            self.assertLessEqual(stat["overlap_hits"],stat["hits"])
             self.assertEqual(stat["slow_n"],5 if trial=="all" else 3)
             self.assertEqual(stat["input_evaluated"]+stat["reused"],sum(r["prompt"] for r in group))
             rank=(len(group)*95+99)//100

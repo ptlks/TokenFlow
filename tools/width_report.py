@@ -14,6 +14,26 @@ from timing_report import slowest,timed_batch
 from width_load import CONFIG,COUNTS,PLAN
 
 
+def followup_window(first,follow):
+    """Bound follow-up admission minus previous completion in the client clock.
+
+    The HTTP exchange brackets the server's wait + service duration. Neither
+    absolute clock offsets nor a symmetric network delay are needed.
+    """
+    end_min=first["sent_ms"]+first["wait_ms"]+first["service_ms"]
+    end_max=first["sent_ms"]+first["e2e_ms"]
+    admit_min=follow["sent_ms"]+follow["wait_ms"]
+    admit_max=follow["sent_ms"]+follow["e2e_ms"]-follow["service_ms"]
+    # Allow for clock precision at both endpoints. Near ties stay unresolved.
+    lower=admit_min-end_max-.4
+    upper=admit_max-end_min+.4
+    require(lower<=upper,"inconsistent follow-up clocks")
+    order="before" if upper<0 else "after" if lower>0 else "uncertain"
+    require(not (follow["reused"] and order=="before"),"reuse before first completion")
+    return dict(prior_index=first["index"],admit_gap_min_ms=lower,admit_gap_max_ms=upper,
+                admit_order=order)
+
+
 def read(folder,*,verify_data=False):
     source=histories() if verify_data else None
     rows,conditions=[],[]
@@ -31,7 +51,15 @@ def read(folder,*,verify_data=False):
                 "width setup changed")
         batch=timed_batch(b,source,reference,n,prefix_limit=CONFIG["cache"])
         require(all(r["output"]>=2 for r in batch),"TPOT requires at least two visible tokens")
-        rows.extend(dict(**r,slots=n) for r in batch)
+        firsts={}
+        for r,s in zip(batch,b["samples"],strict=True):
+            row=dict(**r,slots=n,service_ms=s["service_ms"],prior_index=None,
+                     admit_gap_min_ms=None,admit_gap_max_ms=None,admit_order=None)
+            if row["turns"]==3:
+                firsts[row["session"]]=row
+            else:
+                row.update(followup_window(firsts[row["session"]],row))
+            rows.append(row)
         steps=b["counters"]["steps"]
         participants=sum(r["prefill_rounds"]+r["decode_rounds"] for r in batch)
         conditions.append(dict(trial=trial,slots=n,**gpu,steps=steps,mean_active=participants/steps,
@@ -53,6 +81,10 @@ def summarize(rows):
             tail=slowest(group)
             yield dict(trial=trial,slots=n,n=len(group),followups=sum(r["turns"]==5 for r in group),
                 hits=sum(r["reused"]>0 for r in group),
+                admitted_before=sum(r["admit_order"]=="before" for r in group),
+                admitted_after=sum(r["admit_order"]=="after" for r in group),
+                order_uncertain=sum(r["admit_order"]=="uncertain" for r in group),
+                overlap_hits=sum(r["overlap"] and r["reused"]>0 for r in group),
                 reused=sum(r["reused"] for r in group),input_evaluated=sum(r["prefill_tokens"] for r in group),
                 wait_p95_ms=q("wait_ms"),ttft_p50_ms=q("ttft_ms",50),ttft_p95_ms=q("ttft_ms"),
                 tpot_p50_ms=q("tpot_ms",50),tpot_p95_ms=q("tpot_ms"),e2e_p95_ms=q("e2e_ms"),
@@ -72,7 +104,8 @@ def render(data,out):
     for key,values in (("requests",rows),("conditions",conditions),("summary",summary)):
         write_csv(out/(key+".csv"),values)
     keys=("trial","slots","index","session","turns","prompt","reused","sent_ms",
-          "ttft_ms","tpot_ms","e2e_ms","queue_ms","first_text_service_ms","output")
+          "ttft_ms","tpot_ms","e2e_ms","queue_ms","first_text_service_ms","output",
+          "prior_index","admit_gap_min_ms","admit_gap_max_ms","admit_order")
     payload=json.dumps([{k:r[k] for k in keys} for r in rows],allow_nan=False,separators=(",",":"))
     template=Path(__file__).with_name("width.html").read_text(encoding="utf8")
     page=template.replace("/*DATA*/",payload).replace("/*TTFT*/",str(TARGET_TTFT)).replace("/*TPOT*/",str(TARGET_TPOT))
