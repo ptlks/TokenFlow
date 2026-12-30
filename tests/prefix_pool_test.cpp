@@ -21,15 +21,16 @@ int main() {
     Tokens a(100,1), b=a;
     b[61]=2;
     const Request one={Input{"user",a}};
-    {
-        PrefixPool aligned(1,1024,64);
-        for (int n : {32,63,64,65,128,129,784}) {
+    for (int chunk : {31,64}) {
+        PrefixPool aligned(1,1024,chunk);
+        for (int n : {31,32,62,63,64,65,93,94,128,129,400,784}) {
             Tokens prompt(n,1);
             Request req={Input{"scope",prompt}};
             aligned.acquire(req,0,trim);
             held[0]=n;
             aligned.retire(0,req[0],1024,trim);
-            check(aligned.acquire(req,0,trim)[0].reused==(n-1)/64*64);
+            const int expected=(n-1)/chunk*chunk;
+            check(aligned.acquire(req,0,trim)[0].reused==(expected>=PrefixPool::minimum ? expected : 0));
             aligned.retire(0,{},1024,trim);
         }
     }

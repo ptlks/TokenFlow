@@ -63,6 +63,20 @@ def abort(key,text,decode):
     assert not after["idle_prefix_tokens"]
 
 
+def check_custom_chunk():
+    with instance("fcfs",slots=1,prefix_tokens=1024,chunk_tokens=31):
+        state=metrics()
+        assert state["chunk_tokens"]==state["prefix_alignment"]==31,(
+            state["chunk_tokens"],state["prefix_alignment"])
+        text=" x"*400+"\nWhat is 12+13? Output only the number."
+        cold=single(text,"aligned")
+        warm=single(text,"aligned")
+        assert cold["reused_prompt_tokens"]==0
+        assert warm["reused_prompt_tokens"]==(warm["prompt"]-1)//31*31
+        assert cold["output_sha256"]==warm["output_sha256"]
+    print("custom chunk and prefix alignment verified")
+
+
 def run():
     a=" x"*480+"\nWhat is 19+23? Output only the number."
     b=" y"*480+"\nWhat is 12+13? Output only the number."
@@ -109,3 +123,4 @@ def run():
 
 if __name__=="__main__":
     run()
+    check_custom_chunk()

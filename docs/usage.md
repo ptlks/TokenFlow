@@ -143,7 +143,7 @@ TOKENFLOW_PREFIX_TOKENS=2048 bash tools/serve.sh 8097 fcfs
 |---|---|
 |`TOKENFLOW_PREFIX_TOKENS`|所有空闲序列合计最多保留的位置数，0 关闭。开启时至少 32 且不超过 KV 总预算。默认按 64 对齐时，至少保留 64 才可能命中。|
 |`TOKENFLOW_PREFIX_SLOTS`|可用于活跃请求或空闲前缀的序列总数，默认等于执行槽数，不能超过 `TOKENFLOW_ENGINE_SLOTS`。|
-|`TOKENFLOW_PREFIX_ALIGN`|默认 1，复用长度向下取整到固定分块大小。`0` 为[不对齐对照](../results/alignment/README.md)，可能改变输出。使用共享预算时单次处理量会变，对齐也不能保证批形状一致。|
+|`TOKENFLOW_PREFIX_ALIGN`|默认 1，复用长度向下取整到 `TOKENFLOW_CHUNK_TOKENS` 指定的分块边界。仍需满足最少 32 个 token，例如分块为 31 时，从 62 个位置起可以命中。`0` 为[不对齐对照](../results/alignment/README.md)，可能改变输出。使用共享预算时单次处理量会变，对齐也不能保证批形状一致。|
 
 需要同时保留更多会话时，可以预留 8 个序列编号，同时执行的请求仍为 4 条。这个命令不会改变 8192 个位置的总预算。
 

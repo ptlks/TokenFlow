@@ -514,6 +514,7 @@ int main(int argc,char** argv) try {
     bus.batch_size=std::max(256,bus.engine_slots*prompt_chunk);
     bus.profile=env_int("TOKENFLOW_PROFILE",0,0,1);
     bus.request_timing=env_int("TOKENFLOW_TIMING",0,0,1);
+    bus.chunk_tokens=env_int("TOKENFLOW_CHUNK_TOKENS",prompt_chunk,1,prompt_chunk);
     bus.prefix_limit=env_int("TOKENFLOW_PREFIX_TOKENS",0,0,capacity);
     if (bus.prefix_limit && env_int("TOKENFLOW_PREFIX_ALIGN",1,0,1))
         bus.prefix_alignment=bus.chunk_tokens;
@@ -525,7 +526,6 @@ int main(int argc,char** argv) try {
             bus.profile || std::string_view(argv[4])=="adaptive-peak"))
         throw std::invalid_argument("prefix cache requires >=32 positions, fixed KV reservation and tracing off");
     bus.step_tokens=env_int("TOKENFLOW_STEP_TOKENS",0,0,bus.batch_size);
-    bus.chunk_tokens=env_int("TOKENFLOW_CHUNK_TOKENS",prompt_chunk,1,prompt_chunk);
     if (bus.chunk_tokens!=prompt_chunk && (bus.step_tokens || DispatchTrace::enabled() ||
             std::string_view(argv[4])=="adaptive-peak"))
         throw std::invalid_argument("custom chunk conflicts with shared budget, peak or dispatch replay");
