@@ -15,12 +15,21 @@ PLAN=[(trial,n) for trial,order in ((1,COUNTS),(2,COUNTS[::-1])) for n in order]
 CONFIG=dict(HISTORY_CONFIG,workload="history-width-v1",request_timing=True,
             slots="variable",rate=6.0,cache=4096)
 FOLLOWUP_CONFIG=dict(CONFIG,workload="history-followup-v1",slots=8)
-FOLLOWUP_PLAN=[(trial,arm,8) for trial,order in ((1,("open","serial")),(2,("serial","open")))
-               for arm in order]
 
 
-def run(folder,*,followups=False):
-    plan=FOLLOWUP_PLAN if followups else [(trial,f"slots{n}",n) for trial,n in PLAN]
+def experiment_plan(followups,first_trial):
+    if not followups:
+        if first_trial!=1:
+            raise ValueError("--first-trial requires --followups")
+        return [(trial,f"slots{n}",n) for trial,n in PLAN]
+    if first_trial<1:
+        raise ValueError("trial numbers start at 1")
+    orders=(("open","serial"),("serial","open"))
+    return [(trial,arm,8) for trial,order in enumerate(orders,first_trial) for arm in order]
+
+
+def run(folder,*,followups=False,first_trial=1):
+    plan=experiment_plan(followups,first_trial)
     folder.mkdir(parents=True,exist_ok=False)
     config=fingerprint()
     config.update(FOLLOWUP_CONFIG if followups else CONFIG)
@@ -53,5 +62,6 @@ if __name__=="__main__":
     cli.add_argument("output",type=Path)
     cli.add_argument("--followups",action="store_true",
                      help="hold width at eight and vary whether each follow-up waits for its previous reply")
+    cli.add_argument("--first-trial",type=int,default=1,help="first of two consecutive follow-up schedule seeds")
     args=cli.parse_args()
-    run(args.output,followups=args.followups)
+    run(args.output,followups=args.followups,first_trial=args.first_trial)

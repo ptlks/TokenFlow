@@ -28,8 +28,8 @@ def account(row,prior=None):
     require(row["planned_met"]<=row["met"],"unexpected SLO gain from adding lag")
 
 
-def read(folder,*,verify_data=False):
-    rows,conditions=width_report.read(folder,verify_data=verify_data,followups=True)
+def read(folder,*,verify_data=False,first_trial=1):
+    rows,conditions=width_report.read(folder,verify_data=verify_data,followups=True,first_trial=first_trial)
     firsts={}
     pairs={}
     for r in rows:
@@ -58,8 +58,9 @@ def read(folder,*,verify_data=False):
 
 
 def summarize(rows):
-    for trial in (1,2,"all"):
-        trials=(1,2) if trial=="all" else (trial,)
+    schedules=sorted({r["trial"] for r in rows})
+    for trial in (*schedules,"all"):
+        trials=schedules if trial=="all" else (trial,)
         for arm in ARMS:
             all_rows=[r for r in rows if r["trial"] in trials and r["arm"]==arm]
             # One clock per replay. Never add the idle gap between separate runs.
@@ -99,8 +100,9 @@ if __name__=="__main__":
     cli.add_argument("source",type=Path)
     cli.add_argument("output",type=Path)
     cli.add_argument("--verify-data",action="store_true")
+    cli.add_argument("--first-trial",type=int,default=1)
     args=cli.parse_args()
-    for r in render(read(args.source,verify_data=args.verify_data),args.output):
+    for r in render(read(args.source,verify_data=args.verify_data,first_trial=args.first_trial),args.output):
         if r["trial"]=="all":
             print("{arm} {scope}: from send {sent_ttft_p95_ms:.1f} ms, from plan "
                   "{planned_ttft_p95_ms:.1f} ms, met {planned_met}/{n}".format(**r))

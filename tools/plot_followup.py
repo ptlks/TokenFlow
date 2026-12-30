@@ -15,7 +15,7 @@ def draw(pairs,out):
     fig.text(.047,.934,"TokenFlow    /    FOLLOW-UP REQUESTS",color=EARLY,weight="bold")
     fig.text(.047,.848,"等上一条回答收完，哪几次追问更快了？",fontsize=21,weight="bold",color=INK)
     fig.text(.047,.783,"每根柱子代表一对相同的追问。两组从同一计划时刻开始计时，包含发送前的等待。",color=DIM)
-    for trial,ax in enumerate(axes,1):
+    for trial,ax in zip(sorted({r["trial"] for r in pairs}),axes,strict=True):
         group=[p for p in pairs if p["trial"]==trial and p["turns"]==5]
         delta=[p["saved_ms"] for p in group]
         early=sum(x>0 for x in delta)
@@ -46,7 +46,8 @@ if __name__=="__main__":
     cli.add_argument("source",type=Path)
     cli.add_argument("output",type=Path)
     cli.add_argument("--font")
+    cli.add_argument("--first-trial",type=int,default=1)
     args=cli.parse_args()
     style(args.font)
     args.output.mkdir(parents=True,exist_ok=True)
-    draw(read(args.source)[2],args.output)
+    draw(read(args.source,first_trial=args.first_trial)[2],args.output)

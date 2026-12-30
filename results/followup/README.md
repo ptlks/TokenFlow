@@ -32,6 +32,23 @@
 
 这次测的是客户端发送规则，服务端仍按 FCFS 调度。追问内容取自数据集，已知下一条要发送的消息，不依赖模型当场生成的文字。等待组仍有一次未命中。两轮回放不足以决定其他负载的默认行为。
 
+## 换两份计划再测，命中更多就一定更快吗？
+
+保留对话、设备、模型、可执行文件和达标门槛，按顺序使用第 3、4 轮的随机种子。换了到达间隔与会话顺序，重新启动四次服务，共 192 条请求，全部完成。复测独立汇总，没有并入上面的两轮结果。
+
+|轮次|计划首发到末发|按时发送命中|等待组命中|按时发送首字 P95|等待组首字 P95|等待组首字提前|
+|---|---:|---:|---:|---:|---:|---:|
+|3|9.15 s|15/24|24/24|902.8 ms|660.8 ms|19/24|
+|4|9.20 s|16/24|24/24|650.0 ms|765.8 ms|13/24|
+
+表里只比较追问，统一从计划时刻计时。**第 4 轮全部命中，首字 P95 仍然增加了 115.7 ms。** 如果从实际发送才开始计时，等待组这一项只有 296.4 ms，会得出相反的判断。
+
+![第 3、4 轮逐条比较追问首字时间](repeat/followup.png)
+
+复测两轮合计，等待组 48 条追问里 32 条提前、16 条推迟，配对提前量中位数只有 2.5 ms。按两项延迟门槛同时判定，追问达标从 29/48 增至 33/48，全部请求从 67/96 增至 81/96。不同轮次的收益差别很大，不建议仅凭命中率决定是否让追问等待。
+
+[复测逐条对照](repeat/index.html) · [复测配对数据](repeat/paired.csv) · [复测汇总](repeat/summary.csv) · [运行条件](repeat/conditions.csv)
+
 ## 复算和重跑
 
 - WSL2、RTX 4070 Laptop、Qwen2.5-3B-Instruct Q4_K_M、llama.cpp b13689。8 个执行槽、8 个序列编号、8192 个 KV 位置、空闲前缀上限 4096、按 64 分块及对齐，开启分阶段计时。四次启动各预热 16 条，192 条正式请求全部完成，每条输出 24 个可见 token。
@@ -51,4 +68,13 @@ python3 tools/plot_followup.py results/followup build/followup-check
 ~~~bash
 python3 tools/width_load.py build/new-followup --followups
 python3 tools/followup_report.py build/new-followup build/new-followup-report --verify-data
+~~~
+
+复测使用第 3、4 轮。用 `--first-trial` 选择两轮中第一轮的编号，采集、复算和绘图要使用同一个值。前两行可直接复算已归档的复测，后两行在本地重新采集。
+
+~~~bash
+python3 tools/followup_report.py results/followup/repeat build/followup-repeat-check --first-trial 3
+python3 tools/plot_followup.py results/followup/repeat build/followup-repeat-check --first-trial 3
+python3 tools/width_load.py build/new-repeat --followups --first-trial 3
+python3 tools/followup_report.py build/new-repeat build/new-repeat-report --first-trial 3 --verify-data
 ~~~

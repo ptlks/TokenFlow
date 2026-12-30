@@ -33,7 +33,7 @@ a{color:#09695e}#pairs button{font-size:13px;padding:3px 8px}.focus{background:#
 <h1>等上一条回答收完，追问会更快吗？</h1>
 <p>两组使用同一份计划。按时发送组在计划时刻发起请求。等待组只推迟还没收到上条完整回答的追问，其他会话照常发送。把发送前的时间算进去，才能比较从同一个起点等了多久。</p>
 <nav>
-<label>轮次<select id="trial"><option value="all">两轮合计</option><option value="1">第 1 轮</option><option value="2">第 2 轮</option></select></label>
+<label>轮次<select id="trial"><option value="all">两轮合计</option></select></label>
 <label>范围<select id="scope"><option value="5">追问</option><option value="3">首轮请求</option><option value="all">全部请求</option></select></label>
 </nav>
 <section>
@@ -61,6 +61,7 @@ const data=[{"trial":1,"index":0,"session":21,"turns":3,"prompt":427,"planned_ms
 const key=r=>r.trial+"-"+r.index,fmt=x=>x.toFixed(1);
 const label=r=>"第 "+r.trial+" 轮 · "+(r.index+1)+" · "+(r.turns===5?"追问":"首轮");
 let group=[];
+for(const t of new Set(data.map(r=>r.trial)))$("trial").add(new Option("第 "+t+" 轮",t));
 function render(){
  const chosen=group.find(r=>key(r)===$("pick").value);
  const max=Math.max(...arms.map(a=>chosen[a+"_planned_ttft_ms"]));

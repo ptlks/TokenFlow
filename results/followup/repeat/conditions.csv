@@ -1,0 +1,5 @@
+trial,slots,name,driver_version,memory.used,temperature.gpu,steps,mean_active,idle,evictions,peak_reserved,max_lag_ms,arm
+3,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2698,58,479,3.027,3755,28,4747,0.332,open
+3,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2698,60,517,2.7,3417,20,4562,729.151,serial
+4,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2698,58,491,2.843,3772,19,4837,678.515,serial
+4,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2698,62,450,3.216,3772,27,5122,0.383,open

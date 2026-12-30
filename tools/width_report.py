@@ -11,7 +11,7 @@ from history_load import TARGET_TPOT,TARGET_TTFT,histories,name
 from mixed_report import MODEL_SHA,write_csv
 from slot_report import require
 from timing_report import slowest,timed_batch
-from width_load import CONFIG,COUNTS,PLAN,FOLLOWUP_CONFIG,FOLLOWUP_PLAN
+from width_load import CONFIG,COUNTS,FOLLOWUP_CONFIG,experiment_plan
 
 
 def followup_window(first,follow):
@@ -34,8 +34,8 @@ def followup_window(first,follow):
                 admit_order=order)
 
 
-def read(folder,*,verify_data=False,followups=False):
-    plan=FOLLOWUP_PLAN if followups else [(trial,f"slots{n}",n) for trial,n in PLAN]
+def read(folder,*,verify_data=False,followups=False,first_trial=1):
+    plan=experiment_plan(followups,first_trial)
     expected=FOLLOWUP_CONFIG if followups else CONFIG
     source=histories() if verify_data else None
     rows,conditions=[],[]
