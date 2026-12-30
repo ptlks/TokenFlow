@@ -79,6 +79,7 @@ class Session : public std::enable_shared_from_this<Session> {
                 {"kv_budget",bus.budget}, {"multi_turn",true},
                 {"policy",bus.policy}, {"uptime_ms",now_ms()-bus.started}, {"slots",bus.slots},
                 {"engine_slots",bus.engine_slots},{"max_batch_tokens",bus.batch_size},{"profiling",bus.profile},
+                {"request_timing",bus.request_timing},
                 {"step_token_budget",bus.step_tokens},{"peak_step_tokens",bus.peak_step_tokens.load()},
                 {"prefill_test",bus.prefill_test},{"chunk_tokens",bus.chunk_tokens},
                 {"prefix_limit",bus.prefix_limit},{"prefix_slots",bus.prefix_slots},
@@ -132,11 +133,13 @@ class Session : public std::enable_shared_from_this<Session> {
             if (limit<1 || limit>512) throw std::invalid_argument("range");
             job->limit = int(limit);
             if (auto key=body.as_object().if_contains("prompt_cache_key"); key && !key->is_null()) {
-                auto& s=key->as_string();
-                if (s.empty() || s.size()>96 || s.find_first_not_of(
-                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=s.npos)
+                const auto* s=key->if_string();
+                if (!s || s->empty() || s->size()>96 || s->find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=json::string::npos) {
+                    ++bus.rejected;
                     return output(400,R"({"error":"invalid prompt_cache_key"})",true);
-                if (bus.prefix_limit) job->cache_key.assign(s.data(),s.size());
+                }
+                if (bus.prefix_limit) job->cache_key.assign(s->data(),s->size());
             }
             if (auto options = body.as_object().if_contains("stream_options"); options && !options->is_null()) {
                 if (auto usage = options->as_object().if_contains("include_usage"))

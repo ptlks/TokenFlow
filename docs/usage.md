@@ -75,6 +75,23 @@ python3 tools/demo.py --oasst --policy adaptive-turn --budget 640 --rate 6 --max
 
 第三个参数可以收紧调度器的预算。例如 `bash tools/serve.sh 8097 bounded 320` 限制所有运行中请求合计预留 320 个位置。引擎仍分配 8192 个位置。单条请求的输入长度加输出上限超过预算或 4096 时返回 HTTP 413。当前预算和已预留量见 `/metrics` 的 `kv_budget` 和 `reserved`。
 
+### 首段文本计时
+
+用 `TOKENFLOW_TIMING=1 bash tools/serve.sh 8097 fcfs` 启动。默认关闭，状态见 `/metrics` 的 `request_timing`。开启后，正常完成的 SSE 结束帧在 `tokenflow.timing_v1` 中增加以下字段，单位为毫秒。
+
+|字段|计时区间|
+|---|---|
+|`inbox_ms`|HTTP 请求通过校验到推理线程开始处理这条输入，包括等待前一批结束或同组前面请求的处理时间。|
+|`tokenize_ms`|套用聊天模板并分词。|
+|`queue_ms`|分词完成到选中该请求的调度轮开始，包括估时和等待执行槽。前三项相加等于 `tokenflow.wait_ms`。|
+|`first_text_service_ms`|从该轮决策时刻到首段非空 UTF-8 文本就绪，截止于 SSE 编码前。|
+|`first_text_server_ms`|以上四项之和。客户端首字还包括请求发送、解析和接收 SSE 等开销。|
+|`model_batch_ms`、`first_text_model_batch_ms`|该请求参与的整批模型调用从开始到同步结束的累计墙钟时间，分别统计到请求完成和首段文本就绪。|
+
+`prefill_tokens`、`decode_tokens` 记录实际送入模型的 token 数，`prefill_rounds`、`decode_rounds` 记录参与的批次数。`first_text_rounds` 截止首段文本就绪。未产生非空文本时省略所有 `first_text_*` 字段。首个 token 可能只有部分 UTF-8 字节，此时首段文本会晚于监控页的首 token。
+
+同一次模型调用会计入多个参与者，不能把各请求的模型批耗时相加当作 GPU 成本。要看最慢请求，先按完整请求选样，再拆分阶段。详见[计时实验](../results/timing/README.md)和[执行槽对照](../results/width/README.md)。
+
 ### 限制排队时间
 
 `bash tools/serve.sh 8097 adaptive 8192 2000 expire` 将排队时间限制为 2000 毫秒。第四个参数默认为 0，关闭限时。设置正数时，最后一个参数可选以下模式，省略时使用 `predict`。

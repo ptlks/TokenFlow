@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenFlow · 执行槽与达标吞吐</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f8f7;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:#15323c;font-variant-numeric:tabular-nums}
+main{max-width:1060px;margin:auto;padding:24px 24px 42px}
+header,.line,footer,.legend,.controls,label{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{font-weight:650;font-size:14px;color:#09675b;border-bottom:1px solid #c7dad6;padding-bottom:12px}
+h1{font-size:clamp(24px,3.6vw,34px);line-height:1.35;margin:23px 0 9px}
+h2{font-size:18px;margin:0}p{margin:0}p,small,footer,th{color:#49636e}
+select,button{border:1px solid #b7cdca;color:inherit;background:white;border-radius:6px;cursor:pointer;font:inherit;padding:5px 10px}
+.controls{justify-content:flex-start;gap:26px;margin:21px 0}label{font-weight:600;gap:8px;font-size:14px}
+input{accent-color:#08796a;width:134px;cursor:pointer;margin:0}output{color:#08685c;min-width:65px}
+section{border:1px solid #d5e2df;border-radius:11px;padding:19px 22px;margin:17px 0;background:white}
+.legend{font-size:13px;justify-content:flex-start;gap:16px;margin:12px 0}
+.legend span:before{content:"";display:inline-block;background:var(--c);width:11px;height:11px;border-radius:2px;margin-right:6px}
+.track{display:flex;height:33px;border-radius:4px;overflow:hidden}
+.track span{display:grid;place-items:center;font-weight:bold;font-size:14px;color:white}
+.track span:nth-child(2){color:#48300d}
+.row{display:grid;grid-template-columns:48px 1fr 80px;gap:10px;margin:12px 0;align-items:center}
+.row b:last-child{color:#096b5c;text-align:right}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;font-size:14px;width:100%;margin:12px 0;white-space:nowrap}
+td,th{padding:9px 8px;text-align:right;border-bottom:1px solid #e2ece8}
+th{font-weight:500}th:first-child,td:first-child{padding-left:0;text-align:left}th:last-child,td:last-child{padding-right:0}
+td:first-child,td:last-child{font-weight:650}small{display:block;font-size:13px}
+#grid{margin:12px 0 22px}#grid p{font-size:13px;margin:12px 0 4px}
+.strip{display:grid;grid-template-columns:44px repeat(48,1fr);gap:2px;align-items:center;margin:4px 0;font-size:13px}
+.cell{border-radius:2px;height:24px;border:0;padding:0}
+.cell:hover,.cell.chosen{outline:2px solid #132e39;outline-offset:1px;z-index:1}
+#pick{font-size:14px}#focus{font-size:14px;margin:5px 0}
+footer{font-size:13px}a{color:#09695e}
+@media(max-width:730px){
+ main{padding:15px 10px}.controls{display:grid;gap:10px}.controls label{justify-content:flex-start}
+ input{width:142px}section{padding:15px 12px}.legend{gap:8px;font-size:12px}
+ .row{grid-template-columns:34px 1fr 55px;gap:6px;font-size:13px}.track span{font-size:12px}
+ table{display:grid;grid-auto-flow:column;grid-template-rows:repeat(6,auto);grid-template-columns:1.25fr repeat(3,1fr);font-size:12px;white-space:normal}
+ table:has(#detail){grid-template-rows:repeat(7,auto)}
+ thead,tbody,tr{display:contents}
+ th,td,td:first-child,td:last-child{padding:7px 3px;text-align:right;align-content:center}
+ th,th:last-child{text-align:left;padding-left:0}
+ .strip{grid-template-columns:33px repeat(24,1fr)}
+ .strip b{grid-row:span 2}.strip{margin:8px 0}.cell{height:17px}.cell.chosen{outline-offset:0}#pick{max-width:100%}
+}
+</style>
+</head>
+<body>
+<main>
+<header>TokenFlow　/　执行槽对照<button id="reset">恢复初始值</button></header>
+<h1>更早看到首字，后续还能跟上吗？</h1>
+<p>同样的 8 个序列编号、8192 个 KV 位置和 4096 个空闲前缀位置，只改变同时执行的请求上限。拖动延迟目标，比较每组有多少条同时达标。</p>
+<div class="controls">
+<label>轮次<select id="trial"><option value="all">两轮合计</option><option value="1">第 1 轮</option><option value="2">第 2 轮</option></select></label>
+<label>首字上限<input id="ttft" type="range" min="100" max="2000" step="25"><output for="ttft" id="first"></output></label>
+<label>TPOT 上限<input id="tpot" type="range" min="10" max="60" step="1"><output for="tpot" id="decode"></output></label>
+</div>
+<section>
+<div class="line"><h2>同时达标的请求</h2><small id="total" aria-live="polite"></small></div>
+<div class="legend" id="legend"></div>
+<div id="bars"></div>
+<div class="scroll"><table><thead><tr><th>执行槽</th><th>追问命中</th><th>首字 P95</th><th>TPOT P95</th><th>输出 token / 秒</th><th>达标条 / 秒</th></tr></thead><tbody id="summary"></tbody></table></div>
+<small>首字从客户端发出请求计到收到第一段非空文本。TPOT 是每条请求在服务端的平均输出间隔，两项都以 ms 计。达标吞吐用同时达标的条数除以各轮首发到末次完成的时长之和。</small>
+</section>
+<section>
+<h2>同一条请求在三种配置下的表现</h2>
+<p>按计划发送顺序排列，每格一条。颜色沿用上图，点击任意一格可对照三个结果。</p>
+<div id="grid"></div>
+<div class="line"><select id="pick" aria-label="选择请求"></select><p id="focus"></p></div>
+<div class="scroll"><table><thead><tr><th>执行槽</th><th>复用 token</th><th>调度队列</th><th>执行到文本</th><th>首字</th><th>TPOT</th><th>结果</th></tr></thead><tbody id="detail"></tbody></table></div>
+<small>调度队列从分词完成开始计时。客户端首字还包括开始分词前的等待、分词、HTTP 和 SSE 传输等时间。调整目标只重算达标情况，实际请求时序保持不变。</small>
+</section>
+<footer>OASST1 多轮对话 · Qwen2.5-3B · RTX 4070 Laptop · 目标每秒 6 条 <span><a href="summary.csv">原始目标汇总</a>　<a href="requests.csv">逐条 CSV</a></span></footer>
+</main>
+<script>
+const data=/*DATA*/,defaultFirst=/*TTFT*/,defaultDecode=/*TPOT*/;
+const $=id=>document.getElementById(id),slots=[4,6,8];
+const colors=["#08796a","#edbf69","#466cb0","#924754"],labels=["同时达标","仅首字超标","仅 TPOT 超标","两项都超标"];
+const key=r=>r.trial+"-"+r.index,fmt=x=>x.toFixed(2);
+const status=r=>Number(r.ttft_ms>+$("ttft").value)+2*Number(r.tpot_ms>+$("tpot").value);
+const p95=(g,k)=>g.map(r=>r[k]).sort((a,b)=>a-b)[Math.ceil(g.length*.95)-1];
+const seconds=g=>(Math.max(...g.map(r=>r.sent_ms+r.e2e_ms))-Math.min(...g.map(r=>r.sent_ms)))/1000;
+const title=r=>"第 "+r.trial+" 轮 · 请求 "+(r.index+1)+" · "+(r.turns===3?"首轮":"追问");
+const cells=a=>"<tr>"+a.map(x=>"<td>"+x+"</td>").join("")+"</tr>";
+$("legend").innerHTML=labels.map((x,i)=>'<span style="--c:'+colors[i]+'">'+x+'</span>').join("");
+function selectRequest(id){
+ $("pick").value=id;
+ const matches=slots.map(n=>data.find(r=>key(r)===id&&r.slots===n));
+ $("focus").textContent="会话 "+(matches[0].session+1)+" · 输入 "+matches[0].prompt+" token";
+ $("detail").innerHTML=matches.map(r=>cells([r.slots,r.reused,fmt(r.queue_ms),fmt(r.first_text_service_ms),
+   fmt(r.ttft_ms),fmt(r.tpot_ms),labels[status(r)]])).join("");
+ for(const el of document.querySelectorAll(".cell")){
+  const selected=el.dataset.id===id;
+  el.classList.toggle("chosen",selected);
+  el.setAttribute("aria-pressed",String(selected));
+ }
+}
+function draw(){
+ const trials=$("trial").value==="all"?[1,2]:[+$("trial").value];
+ const groups=slots.map(n=>data.filter(r=>r.slots===n&&trials.includes(r.trial)));
+ const selected=$("pick").value;
+ $("first").textContent=$("ttft").value+" ms";
+ $("decode").textContent=$("tpot").value+" ms";
+ const bars=[],summary=[],totals=[];
+ for(const g of groups){
+  const c=[0,0,0,0],n=g[0].slots;
+  for(const r of g)c[status(r)]++;
+  const duration=trials.reduce((t,i)=>t+seconds(g.filter(r=>r.trial===i)),0);
+  const parts=c.map((x,i)=>'<span style="width:'+100*x/g.length+'%;background:'+colors[i]+'" title="'+labels[i]+' '+x+' 条">'+(x/g.length>=.1?x:"")+'</span>').join("");
+  bars.push('<div class="row"><b>'+n+' 槽</b><div class="track" role="img" aria-label="'+c.map((x,i)=>labels[i]+x+"条").join("，")+'">'+parts+'</div><b>'+c[0]+' / '+g.length+'</b></div>');
+  const hits=g.filter(r=>r.reused>0).length,follow=g.filter(r=>r.turns===5).length;
+  summary.push(cells([n,hits+" / "+follow,fmt(p95(g,"ttft_ms")),fmt(p95(g,"tpot_ms")),
+    fmt(g.reduce((s,r)=>s+r.output,0)/duration),fmt(c[0]/duration)]));
+  totals.push(n+" 槽 "+c[0]+" 条");
+ }
+ $("total").textContent=totals.join("　");
+ $("bars").innerHTML=bars.join("");
+ $("summary").innerHTML=summary.join("");
+ $("grid").innerHTML=trials.map(t=>"<p>第 "+t+" 轮 · 48 条请求</p>"+groups.map(g=>
+   '<div class="strip"><b>'+g[0].slots+' 槽</b>'+g.filter(r=>r.trial===t).map(r=>{
+    const tip=title(r)+" · "+r.slots+" 槽 · "+labels[status(r)];
+    return '<button class="cell" data-id="'+key(r)+'" style="background:'+colors[status(r)]+'" aria-label="'+tip+'" title="'+tip+'"></button>';
+   }).join("")+"</div>").join("")).join("");
+ $("pick").innerHTML=groups[0].map(r=>'<option value="'+key(r)+'">'+title(r)+'</option>').join("");
+ const initial=groups[0].find(r=>key(r)===selected)||groups[0].find(r=>r.turns===5&&r.reused&&!groups[2].find(s=>key(s)===key(r)).reused)||groups[0][0];
+ selectRequest(key(initial));
+}
+function reset(){
+ $("ttft").value=defaultFirst;
+ $("tpot").value=defaultDecode;
+ $("trial").value="all";
+ $("pick").value="";
+ draw();
+}
+$("reset").onclick=reset;
+$("trial").onchange=draw;
+$("ttft").oninput=$("tpot").oninput=draw;
+$("pick").onchange=()=>selectRequest($("pick").value);
+$("grid").onclick=e=>{if(e.target.dataset.id)selectRequest(e.target.dataset.id)};
+reset();
+</script>
+</body>
+</html>

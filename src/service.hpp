@@ -35,7 +35,7 @@ struct Channel {
     int prefix_limit = 0, prefix_slots = 4, prefix_alignment = 1;
     std::atomic_int peak_step_tokens{};
     std::atomic<std::uint64_t> prefill_tokens{}, decode_tokens{};
-    bool profile = false;
+    bool profile = false, request_timing = false;
     std::string prefill_test;
     std::string policy;
     Admission admission;

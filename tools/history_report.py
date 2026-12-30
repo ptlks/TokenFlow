@@ -14,11 +14,11 @@ from mixed_report import MODEL_SHA,write_csv
 from slot_report import require
 
 
-def audit(b,source=None):
+def audit(b,source=None,*,prefix_limit=None):
     trial,arm,rate=b["trial"],b["arm"],b["rate"]
     rows=b["samples"]
     counts=b["counters"]
-    limit,_=ARMS[arm]
+    limit=ARMS[arm][0] if prefix_limit is None else prefix_limit
     ref=list(schedule(trial,rate))
     require(len(rows)==len(ref)==WIDTH,"missing arrivals")
     starts={}

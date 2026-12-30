@@ -8,6 +8,7 @@
 #include "step_profile.hpp"
 #include "token_plan.hpp"
 #include "prefix_pool.hpp"
+#include "request_timing.hpp"
 #include <boost/json.hpp>
 #include <array>
 #include <map>
@@ -26,6 +27,7 @@ struct State {
     int visible{};
     int reused{};
     bool keep_prefix{};
+    RequestTiming timing{};
     LengthHistory::Estimate length{};
     double cap_ms{}, median_ms{}, mean_ms{};
     double remaining32{};
@@ -194,7 +196,9 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 --bus.outstanding;
                 continue;
             }
+            const double pulled=bus.request_timing ? now_ms() : 0;
             auto input = encode(model,job->turns);
+            const double encoded=bus.request_timing ? now_ms() : 0;
             int length = input.size();
             if (length + job->limit > std::min(4096,config.capacity)) {
                 job->send(413,R"({"error":"prompt + max_tokens exceeds sequence or KV budget"})",true);
@@ -206,6 +210,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             auto estimate = predictor.predict(length,job->limit,0,0,width);
             if (estimate.late) ++bus.calibrated;
             State state{job,std::move(input)};
+            if (bus.request_timing) state.timing.begin(job->arrival,pulled,encoded);
             state.length = lengths.predict(length,job->limit);
             state.median_ms = estimate.typical;
             state.mean_ms = predictor.cost(length,0,state.length.steps,width);
@@ -306,6 +311,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             for (int i=0;i<n;++i) {
                 auto& state=*fresh[i];
                 state.admitted=decision_ms;
+                if (bus.request_timing) state.timing.admit(decision_ms);
                 state.slot=grants[i].slot;
                 state.pos=state.reused=grants[i].reused;
                 if (gate.mode!=Gate::off) state.job->send(200,": accepted\n\n",false);
@@ -320,6 +326,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         if (!width) continue;
         llama_batch_ext_clear(batch.get());
         bool prefill = false;
+        std::array<int,8> fed_input{};
         std::array<int,8> planned{};
         if (bus.step_tokens) {
             std::array<int,8> left{};
@@ -335,6 +342,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             prefill |= left > 0;
             int count = bus.step_tokens ? planned[seq] :
                 (left>0 ? (whole_prompt ? left : std::min(bus.chunk_tokens,left)) : 1);
+            fed_input[seq]=left>0 ? count : 0;
             if (left>0) times.prefill+=count;
             else ++times.decode;
             if (profile) {
@@ -377,8 +385,14 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         if (step>bus.peak_step_tokens) bus.peak_step_tokens=step;
         publish();
         ++bus.steps;
+        seq=0;
         for (auto& req : active) {
             auto& state = requests.at(req.id);
+            if (bus.request_timing) {
+                const int input=fed_input[seq];
+                state.timing.observe(input,input==0,synced-started);
+            }
+            ++seq;
             if (state.row<0 || state.job->cancelled) continue;
             state.next = llama_sampler_sample(greedy.get(),ctx,state.row);
             ++state.produced;
@@ -397,7 +411,10 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 state.remaining32 = lengths.predict(req.prompt,req.limit,32).steps;
             }
             auto text = complete_bytes(state.pending,last);
-            if (!text.empty()) state.job->send(200,frame(req.id,text),false);
+            if (!text.empty()) {
+                if (bus.request_timing) state.timing.first_text(now_ms());
+                state.job->send(200,frame(req.id,text),false);
+            }
             if (last) {
                 predictor.finish(req.prompt,req.limit,state.produced);
                 lengths.add(req.prompt,state.produced,eos);
@@ -418,6 +435,20 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 stats["support"] = state.length.at_risk;
                 state.queue_fields(stats);
                 if (profile) stats["profile_id"] = req.id;
+                if (bus.request_timing) {
+                    const auto& t=state.timing;
+                    json::object detail{{"inbox_ms",t.inbox_ms()},{"tokenize_ms",t.tokenize_ms()},
+                        {"queue_ms",t.queue_ms()},{"model_batch_ms",t.model_ms},
+                        {"prefill_tokens",t.prefill_tokens},{"decode_tokens",t.decode_tokens},
+                        {"prefill_rounds",t.prefill_rounds},{"decode_rounds",t.decode_rounds}};
+                    if (t.text) {
+                        detail["first_text_server_ms"]=t.first_text_server_ms();
+                        detail["first_text_service_ms"]=t.first_text_service_ms();
+                        detail["first_text_model_batch_ms"]=t.model_before_text_ms;
+                        detail["first_text_rounds"]=t.rounds_before_text;
+                    }
+                    stats["timing_v1"]=std::move(detail);
+                }
                 if (bus.prefix_limit) {
                     stats["reused_prompt_tokens"]=state.reused;
                     state.keep_prefix=!state.job->cache_key.empty() && !state.job->cancelled;
@@ -482,6 +513,7 @@ int main(int argc,char** argv) try {
     bus.engine_slots=env_int("TOKENFLOW_ENGINE_SLOTS",std::max(4,bus.slots),bus.slots,8);
     bus.batch_size=std::max(256,bus.engine_slots*prompt_chunk);
     bus.profile=env_int("TOKENFLOW_PROFILE",0,0,1);
+    bus.request_timing=env_int("TOKENFLOW_TIMING",0,0,1);
     bus.prefix_limit=env_int("TOKENFLOW_PREFIX_TOKENS",0,0,capacity);
     if (bus.prefix_limit && env_int("TOKENFLOW_PREFIX_ALIGN",1,0,1))
         bus.prefix_alignment=bus.chunk_tokens;

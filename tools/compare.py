@@ -57,7 +57,7 @@ def stream(index, count, start, instruction="Count from 1 to 100.", limit=64):
 @contextmanager
 def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None,
              profile=None, slots=4, engine_slots=None, step_tokens=0, prefill_test="",chunk_tokens=64,
-             prefix_tokens=0,prefix_slots=None,prefix_align=True):
+             prefix_tokens=0,prefix_slots=None,prefix_align=True,request_timing=False):
     if trace is not None and profile is not None:
         raise ValueError("select just one event stream")
     try:
@@ -72,6 +72,7 @@ def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None,
         output = files.enter_context(stream.open("x")) if stream is not None else log
         env = dict(os.environ,TOKENFLOW_TRACE=str(int(trace is not None)),
                    TOKENFLOW_STEP_TOKENS=str(step_tokens),TOKENFLOW_CHUNK_TOKENS=str(chunk_tokens),
+                   TOKENFLOW_TIMING=str(int(request_timing)),
                    TOKENFLOW_PREFIX_TOKENS=str(prefix_tokens),
                    TOKENFLOW_PREFIX_ALIGN=str(int(prefix_align)),
                    TOKENFLOW_PREFIX_SLOTS=str(slots if prefix_slots is None else prefix_slots),

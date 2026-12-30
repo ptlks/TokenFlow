@@ -12,14 +12,14 @@ def connect():
     return http.client.HTTPConnection("127.0.0.1",port,timeout=5)
 
 
-def send(name):
+def send(name,**options):
     client=connect()
     try:
         client.connect()
         if name=="flood":
             client.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,1024)
         client.request("POST","/v1/chat/completions",json.dumps(
-            dict(messages=[dict(role="user",content=name)],stream=True)))
+            dict(messages=[dict(role="user",content=name)],stream=True,**options)))
         return client
     except BaseException:
         client.close()
@@ -55,7 +55,12 @@ with socket.socket() as tmp:
     port=tmp.getsockname()[1]
 server=subprocess.Popen([sys.argv[1],str(port)])
 try:
-    wait_for(outstanding=0,write_overflows=0)
+    wait_for(outstanding=0,write_overflows=0,rejected=0,request_timing=False)
+    for count,key in enumerate(("", "x"*97, "bad key", 42),1):
+        with closing(send("ok",prompt_cache_key=key)) as c:
+            r=c.getresponse()
+            assert r.status==400 and json.load(r)["error"]=="invalid prompt_cache_key"
+        wait_for(rejected=count,queue_full=0,outstanding=0)
     for i in range(3):
         with closing(send("flood")):
             # Deliberately don't read. The stream must close from the server
@@ -73,7 +78,7 @@ try:
     finally:
         for c in held:
             c.close()
-    wait_for(outstanding=0,queue_full=1,cancelled=35,pending_bytes=0)
+    wait_for(outstanding=0,rejected=5,queue_full=1,cancelled=35,pending_bytes=0)
     reuse()
     wait_for(completed=4,pending_frames=0,pending_bytes=0)
     print("3 slow streams, 32 disconnects, 1 queue rejection, 4 reuses verified")

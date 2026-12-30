@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · 首字时间花在哪里</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f8f7;color:#16313d;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1080px;padding:24px 24px 50px;margin:auto}header,nav,.legend,.barlabel,footer,.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-bottom:12px;border-bottom:1px solid #c7dad6;color:#0b675c;font-weight:650;font-size:14px}
+h1{font-size:clamp(25px,3.6vw,34px);line-height:1.35;margin:23px 0 9px}p,h2{margin:0}h2{font-size:18px}p,small,footer{color:#4a6470}
+nav{justify-content:flex-start;margin:20px 0;gap:20px}
+select,button{font:inherit;color:inherit;background:white;border:1px solid #b7cdca;border-radius:6px;padding:5px 9px;cursor:pointer}
+nav label{font-weight:600;display:flex;gap:7px;align-items:center}section{background:white;border:1px solid #d5e2df;border-radius:10px;padding:20px 22px;margin:18px 0}
+.legend{justify-content:flex-start;margin:10px 0 24px;font-size:13px}.legend span:before{display:inline-block;content:"";width:11px;height:11px;background:var(--ink);margin-right:6px;border-radius:2px}
+.barlabel{margin:20px 0 7px}.barlabel strong{font-size:16px}.barlabel b{font-size:20px;color:#096b5c}.barlabel small{font-size:13px}
+.track{height:38px;display:flex;align-items:stretch;background:#f2f5f4;border-radius:3px;overflow:hidden}.track span{min-width:0;display:block;position:relative;overflow:hidden}
+.track span i{position:absolute;right:8px;top:7px;color:white;font-size:13px;font-weight:650;font-style:normal}
+.sub{font-size:13px;color:#4e6670;margin:7px 0 20px}
+table{border-collapse:collapse;font-size:14px;width:100%;margin:12px 0}
+td,th{padding:9px 6px;border-bottom:1px solid #e3eae8;text-align:right}th{font-weight:500;color:#526a73}td:first-child,th:first-child{text-align:left;padding-left:0}td:last-child,th:last-child{padding-right:0}
+a{color:#126a61}.selected{background:#edf6f3}tr button{font-size:13px;padding:3px 6px;border-color:#d3e1dc}td button:hover{background:#e6f2ed}
+#listinfo{font-size:13px}#back{font-size:13px}.scroll{overflow-x:auto}
+.note{padding:12px 14px;background:#f4f8f6;border-radius:6px;margin-top:17px;color:#4a6470;font-size:13px}
+@media(max-width:740px){main{padding:15px 10px}section{padding:14px 12px}nav{gap:12px;font-size:13px}select{padding:5px 6px}td,th{padding:7px 4px;font-size:12px}.legend{gap:9px}.wide{display:none}#sample{max-width:235px}.barlabel b{font-size:18px}.track span i{font-size:11px;right:5px}.top{align-items:start}footer{font-size:13px}}
+</style></head><body><main>
+<header>TokenFlow　/　首字时间拆解<button id="reset">恢复初始值</button></header>
+<h1>第一段回答还没出来，时间花在哪里？</h1>
+<p>从 HTTP 请求通过校验开始，记录开始分词、分词完成、调度放行和首段非空文本就绪的时刻。四段相加得到服务端耗时。</p>
+<nav>
+<label>目标到达率<select id="rate"><option value="6">6 条 / 秒</option><option value="2.5">2.5 条 / 秒</option></select></label>
+<label>轮次<select id="trial"><option value="all">合计</option><option value="1">1</option><option value="2">2</option></select></label>
+<label>查看<select id="selection"><option value="slowest_5pct">各组最慢 5% 的均值</option><option value="all">全部请求的均值</option></select></label>
+</nav>
+<section><div class="top"><h2 id="title"></h2><button id="back" hidden>返回分组统计</button></div>
+<p id="basis"></p>
+<div class="legend"><span style="--ink:#778b96">等待开始分词</span><span style="--ink:#a38db4">分词</span><span style="--ink:#d09138">调度队列</span><span style="--ink:#0b776a">执行到首段文本</span></div>
+<div id="bars"></div>
+<div class="scroll"><table><thead><tr><th>配置</th><th>分词前</th><th>分词</th><th>队列</th><th>执行到文本</th><th>服务端合计</th></tr></thead><tbody id="phases"></tbody></table></div>
+<div class="note">所有时间单位均为 ms。这里展示同一批请求的均值或同一条请求的耗时，各段可以相加。执行段包含这条请求跨过的模型调用、采样和准备工作。模型调用时间覆盖整批，不能跨请求求和当作 GPU 利用率。</div>
+</section>
+<section>
+<div class="top"><h2>查看同一条请求在两组中的结果</h2><select id="sample" aria-label="选择请求"></select></div>
+<p id="listinfo"></p>
+<div class="scroll"><table id="details"><thead><tr><th>配置</th><th>输入</th><th>复用</th><th>调用至文本</th><th>模型批耗时</th><th>客户端首字</th></tr></thead><tbody></tbody></table></div>
+<small>输入及复用以 token 计。调用次数和模型批耗时只累计到首段文本就绪。客户端首字包含网络传输及 SSE 发送等额外时间。</small>
+<h2 style="margin-top:22px">关闭缓存时，最慢的 8 条</h2>
+<table><thead><tr><th>请求</th><th>关闭缓存首字</th><th>开启后首字</th><th>开启后排队</th></tr></thead><tbody id="slow"></tbody></table>
+<small>这份列表按关闭缓存时的客户端首字延迟排序，点击编号可查看两种配置的四段时间。上方“各组最慢 5%”则由每组分别排序，包含的请求可能不同。</small>
+</section>
+<footer>OASST1 多轮对话 · Qwen2.5-3B · RTX 4070 Laptop <a href="requests.csv">逐条 CSV</a></footer>
+</main><script>
+const data=/*DATA*/, $=id=>document.getElementById(id);
+const keys=["inbox_ms","tokenize_ms","queue_ms","first_text_service_ms"],colors=["#778b96","#a38db4","#d09138","#0b776a"],names={off:"关闭缓存",pool8:"8 个序列缓存"};
+const mean=(a,k)=>a.reduce((v,r)=>v+r[k],0)/a.length,fmt=x=>x.toFixed(2);
+let pick="",single=false,groups=[];
+function refresh(){
+ const rate=+$("rate").value,trial=$("trial").value;
+ groups=["off","pool8"].map(arm=>data.filter(r=>r.arm===arm&&r.rate===rate&&(trial==="all"||r.trial===+trial)));
+ const sorted=[...groups[0]].sort((a,b)=>b.ttft_ms-a.ttft_ms||a.index-b.index);
+ if(!groups[0].some(r=>r.trial+"-"+r.index===pick))pick=sorted[0].trial+"-"+sorted[0].index;
+ $("sample").innerHTML=[...groups[0]].sort((a,b)=>a.trial-b.trial||a.index-b.index).map(r=>{
+  const id=r.trial+"-"+r.index;return '<option value="'+id+'">第 '+r.trial+' 轮 · 请求 '+(r.index+1)+' · '+(r.turns===3?"首轮":"追问")+'</option>'
+ }).join("");
+ $("sample").value=pick;
+ $("slow").innerHTML=sorted.slice(0,8).map(r=>{
+  const s=groups[1].find(q=>q.trial===r.trial&&q.index===r.index);
+  return '<tr'+(pick===r.trial+"-"+r.index?' class="selected"':"")+'><td><button data-id="'+r.trial+"-"+r.index+'">第 '+r.trial+' 轮 · '+(r.index+1)+'</button></td><td>'+fmt(r.ttft_ms)+'</td><td>'+fmt(s.ttft_ms)+'</td><td>'+fmt(s.queue_ms)+'</td></tr>'
+ }).join("");
+ draw();
+}
+function draw(){
+ const chosen=groups.map(g=>g.find(r=>r.trial+"-"+r.index===pick));
+ const counts=groups.map(g=>Math.ceil(g.length*.05));
+ const values=groups.map((g,i)=>{
+  const list=single?[chosen[i]]:$("selection").value==="all"?g:[...g].sort((a,b)=>b.ttft_ms-a.ttft_ms||a.trial-b.trial||a.index-b.index).slice(0,counts[i]);
+  return {arm:g[0].arm,n:list.length,total:mean(list,"first_text_server_ms"),client:mean(list,"ttft_ms"),phases:keys.map(k=>mean(list,k))}
+ });
+ $("title").textContent=single?"同一请求的时间组成":$("selection").selectedOptions[0].textContent;
+ $("basis").textContent=single?"第 "+chosen[0].trial+" 轮 · 第 "+(chosen[0].index+1)+" 条请求 · "+(chosen[0].turns===3?"首轮":"追问"):"每组 "+values[0].n+" 条。先选定请求，再对每段耗时取均值。";
+ $("back").hidden=!single;
+ const max=Math.max(...values.map(r=>r.total));
+ $("bars").innerHTML=values.map(v=>'<div class="barlabel"><strong>'+names[v.arm]+'</strong><span><b>'+fmt(v.total)+' ms</b> <small>服务端</small></span></div><div class="track">'+v.phases.map((n,i)=>'<span style="width:'+100*n/max+'%;background:'+colors[i]+'" title="'+keys[i]+" "+fmt(n)+' ms">'+(n/max>.12?'<i>'+n.toFixed(1)+'</i>':"")+'</span>').join("")+'</div><div class="sub">客户端首字 '+fmt(v.client)+' ms · '+v.n+' 条请求</div>').join("");
+ $("phases").innerHTML=values.map(v=>'<tr><td>'+names[v.arm]+'</td>'+v.phases.map(n=>'<td>'+fmt(n)+'</td>').join("")+'<td>'+fmt(v.total)+'</td></tr>').join("");
+ $("listinfo").textContent="已选第 "+chosen[0].trial+" 轮第 "+(chosen[0].index+1)+" 条。下表始终比较这个相同请求。";
+ $("details").querySelector("tbody").innerHTML=chosen.map(r=>'<tr><td>'+names[r.arm]+'</td><td>'+r.prompt+'</td><td>'+r.reused+'</td><td>'+r.first_text_rounds+'</td><td>'+fmt(r.first_text_model_batch_ms)+'</td><td>'+fmt(r.ttft_ms)+'</td></tr>').join("");
+}
+$("sample").onchange=()=>{pick=$("sample").value;single=true;refresh()};
+$("slow").onclick=e=>{const b=e.target.closest("button");if(b){pick=b.dataset.id;single=true;refresh()}};
+$("rate").onchange=$("trial").onchange=()=>{single=false;pick="";refresh()};
+$("selection").onchange=$("back").onclick=()=>{single=false;draw()};
+$("reset").onclick=()=>{$("rate").value="6";$("trial").value="all";$("selection").value="slowest_5pct";single=false;pick="";refresh()};
+refresh();
+</script></body></html>

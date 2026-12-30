@@ -27,6 +27,7 @@ def single(text,key):
     assert after["reused_prompt_tokens"]-before["reused_prompt_tokens"]==hit
     assert after["idle_prefix_tokens"]<=after["prefix_limit"]
     assert after["prefix_fallbacks"]==0
+    assert not after["request_timing"] and "timing_v1" not in r
     return r
 
 
@@ -67,8 +68,11 @@ def run():
     b=" y"*480+"\nWhat is 12+13? Output only the number."
     with instance("fcfs",budget=4096,prefix_tokens=1400,slots=2,step_tokens=64):
         assert metrics()["prefix_limit"]==1400
+        rejected=metrics()["rejected"]
         for key in ("", "a"*97, "space key", 42):
             assert request(("bad","en",a),0,time.monotonic(),12,cache_key=key)["status"]==400
+            rejected+=1
+            assert metrics()["rejected"]==rejected
         assert not single(a,None)["reused_prompt_tokens"] and not idle()["idle_prefix_tokens"]
         first=single(a,"A")
         assert first["reused_prompt_tokens"]==0

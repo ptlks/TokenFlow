@@ -1,0 +1,60 @@
+name: CPU tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release
+            mode: Release
+            server: "OFF"
+            flags: ""
+            link_flags: ""
+          - name: HTTP with ASan and UBSan
+            mode: Debug
+            server: "ON"
+            flags: "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie"
+            link_flags: "-no-pie"
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install transport headers
+        if: matrix.server == 'ON'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libboost-json1.83-dev
+      - name: Configure
+        run: |
+          cmake -S . -B build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE="${{ matrix.mode }}" \
+            -DTOKENFLOW_SERVER="${{ matrix.server }}" \
+            -DCMAKE_CXX_FLAGS="${{ matrix.flags }}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.link_flags }}"
+      - name: Build
+        run: cmake --build build-ci -j2
+      - name: Test C++ modules, HTTP lifecycle and archived experiments
+        run: ctest --test-dir build-ci --output-on-failure --timeout 120
