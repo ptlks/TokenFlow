@@ -51,21 +51,34 @@ def turn_workload(path, *, repeats=False):
 
 
 def run(path, *, turns=False, repeats=False):
-    path.mkdir(parents=True,exist_ok=False)
     source = Path(".local/oasst.gz")
     if repeats:
         warm,groups = turn_workload(source,repeats=True)
     else:
         warm,pairs = (turn_workload if turns else workload)(source)
         groups = [pairs,pairs[::-1]]
-    caps = next(budgets())
-    signatures = [digest([(item[0],item[1],cap) for item,cap in batch]) for batch in groups]
-    if not turns and not repeats and signatures[0]!=WORKLOAD:
+    if not turns and not repeats and signature(groups[0])!=WORKLOAD:
         raise ValueError("unexpected test questions")
-    metadata = fingerprint()
+    plan = []
     for trial,variant in (REPEAT_ORDER if repeats else TURN_ORDER if turns else ORDER):
-        tag = f"{trial}-{variant}"
         policy,budget = (variant,640) if turns or repeats else ("adaptive",variant)
+        plan.append((trial,variant,policy,budget))
+    seed = REPEAT_SEED if repeats else TURN_SEED if turns else HOLDOUT
+    collect(path,warm,groups,plan,seed,reverse=not repeats)
+
+
+def signature(batch):
+    return digest([(item[0],item[1],cap) for item,cap in batch])
+
+
+def collect(path,warm,groups,plan,seed,*,reverse=False):
+    """Start a fresh process per measurement. All variants share the same warm-up."""
+    path.mkdir(parents=True,exist_ok=False)
+    caps = next(budgets())
+    signatures = list(map(signature,groups))
+    metadata = fingerprint()
+    for trial,variant,policy,budget in plan:
+        tag = f"{trial}-{variant}"
         trace = path/(tag+".trace.part")
         rows,limits = zip(*groups[trial-1],strict=True)
         with instance(policy,budget,max_queue_ms=TARGET,admission="shadow",trace=trace), \
@@ -88,10 +101,10 @@ def run(path, *, turns=False, repeats=False):
                 raise RuntimeError(f"incomplete observation in {tag}")
         data = trace.read_bytes()
         lines = data.splitlines()
-        if not lines[0].startswith((b"TF1 ",b"TF2 ")) or not lines[-1].startswith(b"Z "):
+        if not lines[0].startswith((b"TF1 ",b"TF2 ",b"TF3 ")) or not lines[-1].startswith(b"Z "):
             raise ValueError("truncated trace or output not isolated")
-        cfg = dict(metadata,budget=budget,scenario_seed=REPEAT_SEED if repeats else TURN_SEED if turns else HOLDOUT,
-                   workload=signatures[trial-1] if repeats else signatures[0],
+        cfg = dict(metadata,budget=budget,scenario_seed=seed,
+                   workload=signatures[0 if reverse else trial-1],
                    warm_width=2,trace_sha256=hashlib.sha256(data).hexdigest())
         entry = dict(config=cfg,trial=trial,mode="shadow",max_queue_ms=TARGET,rate=RATE,
                      policy=policy,gpu=gpu,**b)

@@ -1,0 +1,7 @@
+trial,mode,name,driver_version,memory.used,temperature.gpu,rounds,max_batch,mixed_rounds
+1,whole,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,3606,54,1536,1570,9
+1,fixed,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,3594,60,1537,130,118
+1,shared,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,3602,58,1539,64,237
+2,shared,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,3602,60,1537,64,235
+2,fixed,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,3594,56,1538,130,119
+2,whole,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,3606,60,1536,1570,9

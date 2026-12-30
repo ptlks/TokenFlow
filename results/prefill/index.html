@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenFlow · 长输入与生成停顿</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#132f3c;background:#f6f9f9;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{margin:auto;max-width:1080px;padding:28px 22px 56px}header,nav,.label,.line,.key{display:flex;justify-content:space-between;align-items:center;gap:12px}
+header{color:#00735c;font-weight:650;border-bottom:1px solid #c9dbd9;padding-bottom:12px}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3.7vw,34px);margin:24px 0 7px;line-height:1.4}
+p,.key,small{color:#48626e}h2{font-size:18px}section{padding:22px;background:white;border-radius:10px;border:1px solid #d3dfe0;margin:20px 0}
+nav{gap:35px;margin:10px 0 22px}label{display:block;flex:1}input{width:100%;margin:11px 0 0;accent-color:#007864}.label{font-weight:600}
+output{font-size:19px;color:#037061}button{background:white;color:inherit;cursor:pointer;font:inherit;border:1px solid #bccdd3;border-radius:6px;padding:5px 13px}
+button:focus-visible,input:focus-visible,.cells button.chosen{outline:2px solid #142f3b;outline-offset:2px}
+.cells{display:grid;grid-template-columns:repeat(18,minmax(0,1fr));gap:6px;flex:1}
+.cells button{border:0;text-align:center;font-size:12px;font-weight:600;padding:0;height:33px;border-radius:4px}
+.ok{background:#c6ecdf;color:#075446}.stall{background:#f8cdbe;color:#852e12}.slow{background:#e1e5ff;color:#334595}.both{background:#536574;color:white}
+.line{margin-top:13px}.line>strong{width:102px}.line>b{width:60px;text-align:right}
+.key{justify-content:flex-start;flex-wrap:wrap;font-size:13px;margin-top:17px}.key span{border-radius:4px;padding:2px 7px}
+#focus{border-top:1px solid #d8e2e3;margin-top:20px;padding-top:15px}
+#focus div{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:8px;padding:6px 0}#focus span{text-align:right}
+#focus .bad{color:#9b3d19;font-weight:650}#focus p{font-size:14px}img{display:block;width:100%;height:auto}a{color:#14609a}
+@media(max-width:730px){main{padding:16px 10px}section{padding:14px}nav{display:block}label{margin-top:12px}.line{flex-wrap:wrap;gap:7px}.cells{flex-basis:100%;order:3;grid-template-columns:repeat(9,minmax(0,1fr))}.line>strong{width:auto}.cells button{height:32px}header,#focus{font-size:13px}.key{gap:4px}h2{font-size:16px}}
+</style></head><body><main>
+<header><span>TokenFlow / 分块预填充</span><button id="reset">恢复初始值</button></header>
+<h1>让已有回答少停顿，还是让新问题早点出字？</h1>
+<p>两条回答持续输出，每隔 1.5 秒同时发来两条 784 token 的输入。每种方案共测 18 次突发。拖动下方阈值，查看有几次同时满足两个条件。</p>
+<section><nav>
+<label><span class="label">背景流最大停顿 <output id="pauseText"></output></span><input id="pause" type="range" min="10" max="400" step="5" value="50"></label>
+<label><span class="label">两条长输入都收到首字 <output id="latencyText"></output></span><input id="latency" type="range" min="100" max="1200" step="10" value="500"></label>
+</nav>
+<div id="groups"></div>
+<div class="key"><span class="ok">两项都达标</span><span class="stall">背景流停顿过长</span><span class="slow">新问题首字太晚</span><span class="both">两项都未达标</span></div>
+<div id="focus" aria-live="polite"></div>
+<p>每格代表一次突发，点击编号看同一次实验在三种配置下的结果。停顿取从本次首个长输入发出起 1.2 秒内结束的相邻输出间隔，取两条背景流中更长的那个。首字时间从本次首个长输入发出算到两个回答都出字。</p>
+</section>
+<h2>第一轮第一次回放</h2><p>下图固定展示一次回放。上方阈值只改变达标统计。<a href="waveform.png">放大原图</a> · <a href="tradeoff.png">查看汇总</a></p>
+<img src="waveform.png" alt="三种预填充策略在相同到达计划下的客户端输出间隔">
+<p>初始阈值只是示例。每次突发同时观察四个请求，这里的比例不能用作单请求成功率或单位时间的请求吞吐量。</p>
+</main>
+<script>
+const points=[{"mode":"whole","trial":1,"rep":1,"injection":1,"latency":235.65854200001013,"pause":229.94217600000002},{"mode":"whole","trial":1,"rep":1,"injection":2,"latency":235.82110500001363,"pause":232.4132440000003},{"mode":"whole","trial":1,"rep":1,"injection":3,"latency":248.74075400020956,"pause":237.69650899999988},{"mode":"whole","trial":1,"rep":2,"injection":1,"latency":247.77295700005197,"pause":239.95801499999993},{"mode":"whole","trial":1,"rep":2,"injection":2,"latency":243.58362700013458,"pause":237.7016020000001},{"mode":"whole","trial":1,"rep":2,"injection":3,"latency":249.87343300017528,"pause":243.3843109999998},{"mode":"whole","trial":1,"rep":3,"injection":1,"latency":241.74553300008483,"pause":232.53213900000003},{"mode":"whole","trial":1,"rep":3,"injection":2,"latency":241.69002399980855,"pause":237.957038},{"mode":"whole","trial":1,"rep":3,"injection":3,"latency":248.0791319999298,"pause":243.84286900000006},{"mode":"fixed","trial":1,"rep":1,"injection":1,"latency":399.43458999982795,"pause":34.23744499999998},{"mode":"fixed","trial":1,"rep":1,"injection":2,"latency":400.201591999803,"pause":33.60803699999997},{"mode":"fixed","trial":1,"rep":1,"injection":3,"latency":408.6809800000992,"pause":33.64565399999992},{"mode":"fixed","trial":1,"rep":2,"injection":1,"latency":405.34637699988707,"pause":35.267292999999995},{"mode":"fixed","trial":1,"rep":2,"injection":2,"latency":402.62153400021816,"pause":34.55273599999964},{"mode":"fixed","trial":1,"rep":2,"injection":3,"latency":412.6027530001011,"pause":35.013332999999875},{"mode":"fixed","trial":1,"rep":3,"injection":1,"latency":407.8373269999247,"pause":34.85329200000001},{"mode":"fixed","trial":1,"rep":3,"injection":2,"latency":409.9470099999962,"pause":35.9238849999997},{"mode":"fixed","trial":1,"rep":3,"injection":3,"latency":402.27546599999187,"pause":33.819528999999875},{"mode":"shared","trial":1,"rep":1,"injection":1,"latency":484.0203730000212,"pause":24.34904300000005},{"mode":"shared","trial":1,"rep":1,"injection":2,"latency":480.2059680000639,"pause":22.96422100000018},{"mode":"shared","trial":1,"rep":1,"injection":3,"latency":474.5482620000985,"pause":22.81899499999963},{"mode":"shared","trial":1,"rep":2,"injection":1,"latency":460.3644210001221,"pause":21.82180900000003},{"mode":"shared","trial":1,"rep":2,"injection":2,"latency":460.1678690000881,"pause":21.401620999999977},{"mode":"shared","trial":1,"rep":2,"injection":3,"latency":474.4170930000564,"pause":23.82411400000001},{"mode":"shared","trial":1,"rep":3,"injection":1,"latency":469.19568900011654,"pause":23.017153000000008},{"mode":"shared","trial":1,"rep":3,"injection":2,"latency":465.10871999998926,"pause":21.984032000000298},{"mode":"shared","trial":1,"rep":3,"injection":3,"latency":478.81580400007806,"pause":22.070714999999836},{"mode":"shared","trial":2,"rep":1,"injection":1,"latency":462.6958950000244,"pause":22.170744000000013},{"mode":"shared","trial":2,"rep":1,"injection":2,"latency":486.27217400007794,"pause":26.41816000000017},{"mode":"shared","trial":2,"rep":1,"injection":3,"latency":485.30621700001575,"pause":28.67581599999994},{"mode":"shared","trial":2,"rep":2,"injection":1,"latency":470.66068399999494,"pause":22.182544000000007},{"mode":"shared","trial":2,"rep":2,"injection":2,"latency":479.8097030000008,"pause":23.749648999999863},{"mode":"shared","trial":2,"rep":2,"injection":3,"latency":471.80334800009405,"pause":23.0988940000002},{"mode":"shared","trial":2,"rep":3,"injection":1,"latency":465.64058500007377,"pause":23.721492000000012},{"mode":"shared","trial":2,"rep":3,"injection":2,"latency":472.29351000009956,"pause":23.39283800000021},{"mode":"shared","trial":2,"rep":3,"injection":3,"latency":487.87189900008343,"pause":26.21937799999978},{"mode":"fixed","trial":2,"rep":1,"injection":1,"latency":393.84183700030917,"pause":34.10431200000005},{"mode":"fixed","trial":2,"rep":1,"injection":2,"latency":391.4069360002941,"pause":33.96886499999982},{"mode":"fixed","trial":2,"rep":1,"injection":3,"latency":407.6906760001293,"pause":34.36599499999966},{"mode":"fixed","trial":2,"rep":2,"injection":1,"latency":390.13943899999504,"pause":33.731835000000046},{"mode":"fixed","trial":2,"rep":2,"injection":2,"latency":399.1021860001638,"pause":33.49788099999978},{"mode":"fixed","trial":2,"rep":2,"injection":3,"latency":411.0518699999375,"pause":35.442577999999685},{"mode":"fixed","trial":2,"rep":3,"injection":1,"latency":400.03853700000036,"pause":33.63880100000006},{"mode":"fixed","trial":2,"rep":3,"injection":2,"latency":412.2005909998734,"pause":34.54169299999967},{"mode":"fixed","trial":2,"rep":3,"injection":3,"latency":412.84779700026775,"pause":35.72964499999989},{"mode":"whole","trial":2,"rep":1,"injection":1,"latency":239.8466599997846,"pause":234.687451},{"mode":"whole","trial":2,"rep":1,"injection":2,"latency":244.2002960001446,"pause":238.77739199999996},{"mode":"whole","trial":2,"rep":1,"injection":3,"latency":246.06612000025052,"pause":240.43560500000012},{"mode":"whole","trial":2,"rep":2,"injection":1,"latency":239.13666599992212,"pause":232.300793},{"mode":"whole","trial":2,"rep":2,"injection":2,"latency":242.70667900009357,"pause":237.78776100000005},{"mode":"whole","trial":2,"rep":2,"injection":3,"latency":246.22634499974083,"pause":243.08111400000007},{"mode":"whole","trial":2,"rep":3,"injection":1,"latency":251.82623600039733,"pause":240.12619399999994},{"mode":"whole","trial":2,"rep":3,"injection":2,"latency":254.96156100007283,"pause":245.37764500000003},{"mode":"whole","trial":2,"rep":3,"injection":3,"latency":253.78853599977447,"pause":243.26750399999992}];
+const $=id=>document.getElementById(id), names={whole:"整段预填充",fixed:"每条分块 64",shared:"每轮共享 64"};
+const kinds=["ok","stall","slow","both"];
+const series=Object.entries(names).map(([key,name])=>({name,rows:points.filter(x=>x.mode===key)}));
+let pick=0;
+function show(){
+ const pause=+$("pause").value,latency=+$("latency").value;
+ $("pauseText").textContent=pause+" ms";$("latencyText").textContent=latency+" ms";
+ const code=r=>Number(r.pause>pause)+2*Number(r.latency>latency);
+ $("groups").innerHTML=series.map(({name,rows})=>'<div class="line"><strong>'+name+'</strong><div class="cells">'+rows.map((r,i)=>'<button type="button" aria-label="'+name+' 第 '+(i+1)+' 次" data-i="'+i+'" class="'+kinds[code(r)]+(pick===i?' chosen':'')+'">'+(i+1)+'</button>').join("")+'</div><b>'+rows.filter(r=>!code(r)).length+' / '+rows.length+'</b></div>').join("");
+ const r=series[0].rows[pick];
+ const cell=(v,t)=>'<span class="'+(v>t?'bad':'')+'">'+v.toFixed(1)+' ms</span>';
+ $("focus").innerHTML='<p>第 '+r.trial+' 轮 · 第 '+r.rep+' 次回放 · 第 '+r.injection+' 对长输入</p><div><b>方案</b><span>最长停顿</span><span>等到首字</span></div>'+series.map(({name,rows})=>'<div><strong>'+name+'</strong>'+cell(rows[pick].pause,pause)+cell(rows[pick].latency,latency)+'</div>').join("");
+}
+$("groups").onclick=e=>{if(e.target.dataset.i!==undefined){let label=e.target.getAttribute("aria-label");pick=+e.target.dataset.i;show();document.querySelector('[aria-label="'+label+'"]').focus({preventScroll:true})}};
+$("reset").onclick=()=>{$("pause").value=50;$("latency").value=500;pick=0;show()};
+$("pause").oninput=$("latency").oninput=show;show();
+</script></body></html>

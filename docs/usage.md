@@ -1,0 +1,153 @@
+# 运行 TokenFlow
+
+以下命令均从仓库根目录执行。没有模型时可以先跑[调度回放](../README.md)。第一次开 GPU 服务，先按下方“下载模型、编译并启动服务”准备依赖。
+
+
+在 Ubuntu 24.04 / WSL2 上测试过，显卡是 RTX 4070 Laptop 8 GB，模型是 Qwen2.5-3B-Instruct Q4_K_M。
+
+模型与程序就绪后，可以在项目根目录运行 `python3 tools/chat.py`。脚本会复用本机 8097 端口上已有的 TokenFlow，否则启动一个临时 FCFS 实例。输入 `/clear` 清空历史，`/exit` 退出。只有脚本自己启动的服务会随之关闭。
+
+### 看一批请求怎么跑
+
+在 WSL 的项目根目录执行 `python3 tools/demo.py`。等终端显示地址，打开 [http://127.0.0.1:18098/monitor](http://127.0.0.1:18098/monitor)，回到终端按回车。每次发 24 条数数题，输入 `q` 关闭临时服务。有[对话数据](../results/dialogue/README.md)时，加上 `--oasst` 就能换成真实中英文问题。用 `--policy sjf` 可以切换到最短任务优先。
+
+想看队列积压时会发生什么，可以改成每秒发 6 条，连续发 72 条。下面这组把排队上限设为 2 秒。监控页底部会显示有多少请求因队满、预测超时或实际超时被拒绝。去掉 `--oasst` 可以直接用数数题。
+
+```bash
+python3 tools/demo.py --oasst --rate 6 --max-queue-ms 2000 --admission predict
+```
+
+如果已经用 `bash tools/serve.sh 8097 adaptive` 启动了服务，直接打开 [8097 的监控页](http://127.0.0.1:8097/monitor)。演示脚本会额外加载一份模型，建议一次只启动一个服务。
+
+<details>
+<summary>查看监控页和计时口径</summary>
+
+![24 条并发请求运行中的监控页](live-monitor.png)
+
+页面每秒读一次 `/metrics`，曲线保留最近一分钟。等待数包含网络层已接收、推理线程还未取走的请求。输出速度取相邻两次采样间的可见 token 增量除以时间。页面只读统计，不显示问题和答案。
+
+KV 条形图里，深色是当前执行的序列已经送进模型的逻辑位置，浅色是预留但还没用的位置。两者合起来才是准入时扣除的预算。不能从这里读出整卡显存占用。
+
+延迟按最近 128 条完成请求计算 P95。首 token 从服务接收请求计到模型采样出第一个非结束 token，未输出文本 token 的请求不参与这一项。每 token 时间只统计至少输出两个 token 的请求。压测报告里的首字从客户端发送计到收到非空文本，另含网络和编码时间。
+
+</details>
+
+<details>
+<summary>下载模型、编译并启动服务</summary>
+
+另外需要 NVIDIA 驱动、Python 3.12、curl 和 Boost 1.83 开发头文件。模型和推理库放在 `.local/`。
+
+```bash
+python3 tools/bootstrap.py
+curl -fL -C - -o .local/qwen.gguf.part https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf
+echo "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d  .local/qwen.gguf.part" | sha256sum -c - && mv -n .local/qwen.gguf.part .local/qwen.gguf
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOKENFLOW_GPU=ON -DTOKENFLOW_SERVER=ON
+cmake --build build -j 3
+ctest --test-dir build --output-on-failure
+bash tools/serve.sh 8097 guarded
+```
+
+服务只监听本机。另开一个终端测试 SSE 接口。
+
+```bash
+curl -N http://127.0.0.1:8097/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"用两句话解释 KV Cache。"}],"max_tokens":96,"stream":true}'
+curl http://127.0.0.1:8097/metrics
+```
+
+服务使用贪心解码。`messages` 按 user、assistant 交替排列，以 user 开始和结束，最多 63 条、正文合计 12000 字节。每次请求都按聊天模板重新编码全部上下文，服务端不保存会话。终端客户端在上下文超限时先移除最早的完整对话轮次。输入长度加上 `max_tokens` 不能超过 4096。
+
+带 `finish_reason` 的事件保留 `tokenflow` 字段，其中 `tokens` 不计结束标记。传入 `"stream_options":{"include_usage":true}` 后，在 `[DONE]` 之前还会返回一条 `choices` 为空的用量事件，`usage.completion_tokens` 包含采样到的结束标记。
+
+单独检查 GPU 加载和并发输出可以运行 `bash tools/probe.sh`，见[测试记录](../results/README.md)。
+
+</details>
+
+`bash tools/serve.sh 8097 fcfs` 在 8097 端口启动服务，按到达顺序调度。把 `fcfs` 换成 `sjf`、`hrrn`、`fit`、`bounded`、`fixed`、`guarded`、`cooldown`、`adaptive-cap` 或 `adaptive` 可以切换策略。
+
+还有三个实验选项。`adaptive-peak` 用[同时占用峰值](../results/peak/README.md)预留 KV，最多 4 槽。`adaptive-one` 最多允许被超过一次。`adaptive-turn` 允许继续超过，但要给已经让过、现在又放得下的请求留出执行机会。可以在监控页观察小预算下的排队情况。
+
+```bash
+python3 tools/demo.py --oasst --policy adaptive-turn --budget 640 --rate 6 --max-queue-ms 2000 --admission shadow
+```
+
+默认同时跑 4 条请求，共用 8192 个 KV 缓存位置。排队和运行中的请求合计达到 32 条后，新请求返回 HTTP 429。
+
+第三个参数可以收紧调度器的预算。例如 `bash tools/serve.sh 8097 bounded 320` 限制所有运行中请求合计预留 320 个位置。引擎仍分配 8192 个位置。单条请求的输入长度加输出上限超过预算或 4096 时返回 HTTP 413。当前预算和已预留量见 `/metrics` 的 `kv_budget` 和 `reserved`。
+
+### 限制排队时间
+
+`bash tools/serve.sh 8097 adaptive 8192 2000 expire` 将排队时间限制为 2000 毫秒。第四个参数默认为 0，关闭限时。设置正数时，最后一个参数可选以下模式，省略时使用 `predict`。
+
+|模式|何时返回 HTTP 429|
+|---|---|
+|`expire`|调度前发现请求等满了指定时间|
+|`predict`|[试排](../src/admission.cpp)预计会等到上限时提前拒绝，已排队的请求仍检查到期时间|
+|`shadow`|记录试排预测，实际行为同 `expire`，用于检查误判|
+|`risk-shadow`|用不同的回答长度多试排 32 次，只记结果，到期才拒绝|
+|`consensus`|原预测和至少 24 次试排都超时才提前拒绝，保留到期检查|
+
+最后两种仅支持 `adaptive`。可以运行 `python3 tools/demo.py --oasst --rate 6 --max-queue-ms 2000 --admission consensus`。采样时，`expired_draws` 记录试排中有几次超时，`scenario_us` 是额外计算用时。原预测未超时时，`consensus` 会跳过采样。
+
+32 条在途请求的限制始终有效。开启限时后，服务等到请求获准执行才发送 SSE 响应头，排队阶段可以直接返回 JSON 错误。`reason` 区分 `queue_full`、`queue_expired` 和 `queue_predicted`。预测值见 `predicted_wait_ms`，单位为毫秒。
+
+排队限时只管还没开始执行的请求。adaptive 自带的两秒等待保护只禁止后续请求越过它，两项设置相互独立。
+
+在 `shadow` 下，排到时限一半还没获准执行的请求会再估一次。`review_at_ms` 是复估时已经等了多久，`reviewed_wait_ms` 是复估的排队总时长。两次估计都不会触发提前拒绝。
+
+
+## 并发和单步输入量
+
+以下示例每次单独启动一个服务。未配置时，调度器使用 4 个执行槽，每条活跃输入每轮最多预填充 64 个 token。设 `TOKENFLOW_SLOTS` 可选择 1 到 8 个槽。若要对比槽数，可以用 `TOKENFLOW_ENGINE_SLOTS` 固定后端容量，它不能小于调度槽数。
+
+~~~bash
+TOKENFLOW_SLOTS=8 bash tools/serve.sh 8097 fcfs
+TOKENFLOW_STEP_TOKENS=64 bash tools/serve.sh 8097 fcfs
+TOKENFLOW_CHUNK_TOKENS=31 bash tools/serve.sh 8097 fcfs
+~~~
+
+第二行使用[单轮共享预算](../results/prefill/README.md)。每条正在解码的请求占一个位置，剩余位置分给新输入。正数预算不能低于槽数或高于引擎批上限。0 表示沿用固定分块。这个开关控制一轮送给模型的 token 数。启动脚本的第三个参数控制所有在运行请求可以占用的 KV 位置总数。两者单位相似，作用时间不同。
+
+第三行将固定分块改为每条每轮最多 31 个。可选 1 到 64，非默认值与共享预算、adaptive-peak、逐轮调度回放不能同时用。用[逐步回放](../results/allocation/index.html)看每条固定上限和全批共享上限的区别。
+
+`/metrics` 返回 `slots`、`engine_slots`、`max_batch_tokens`、`chunk_tokens`、`step_token_budget` 和 `peak_step_tokens`。累计的 `prefill_tokens`、`decode_tokens` 统计实际送入模型的输入量，和响应中实际输出的 `tokens` 不同。
+
+## 多轮对话复用前缀
+
+默认不保留 KV。在第一个终端启动服务，在第二个终端运行 `python3 tools/chat.py`。先发一段超过 64 个 token 的材料，再接着问。命中时终端会显示复用了多少个输入 token。打开[监控页](http://127.0.0.1:8097/monitor)可以看到空闲缓存和累计命中数。
+
+~~~bash
+TOKENFLOW_PREFIX_TOKENS=2048 bash tools/serve.sh 8097 fcfs
+~~~
+
+聊天脚本为每次会话生成一个随机键。`/clear` 清除客户端历史并换键，旧缓存会在被覆盖、回收或服务退出时释放。自行发请求时，在 JSON 顶层加 `"prompt_cache_key":"demo-1"`。键可用 1 至 96 个英文字母、数字、下划线、点和短横线。必须同时匹配会话键和从头连续相等的输入 token。不同会话不要共用键。键由客户端自行指定，不提供身份认证，服务绑定在本机回环地址。
+
+|设置|含义|
+|---|---|
+|`TOKENFLOW_PREFIX_TOKENS`|所有空闲序列合计最多保留的位置数，0 关闭。开启时至少 32 且不超过 KV 总预算。默认按 64 对齐时，至少保留 64 才可能命中。|
+|`TOKENFLOW_PREFIX_SLOTS`|可用于活跃请求或空闲前缀的序列总数，默认等于执行槽数，不能超过 `TOKENFLOW_ENGINE_SLOTS`。|
+|`TOKENFLOW_PREFIX_ALIGN`|默认 1，复用长度向下取整到固定分块大小。`0` 为[不对齐对照](../results/alignment/README.md)，可能改变输出。使用共享预算时单次处理量会变，对齐也不能保证批形状一致。|
+
+需要同时保留更多会话时，可以预留 8 个序列编号，同时执行的请求仍为 4 条。这个命令不会改变 8192 个位置的总预算。
+
+~~~bash
+TOKENFLOW_ENGINE_SLOTS=8 TOKENFLOW_PREFIX_SLOTS=8 TOKENFLOW_PREFIX_TOKENS=4096 bash tools/serve.sh 8097 fcfs
+~~~
+
+前缀缓存只复用已完成请求的输入部分。活动请求仍然全量预留，空闲项随时可回收。不能与依赖完整输入进度的 adaptive-peak、逐轮调度日志或步骤计时同时打开。启用时每条 SSE 的末帧额外返回 `reused_prompt_tokens`。输入长度 `prompt` 和用量中的 `prompt_tokens` 仍计完整输入。
+
+监控中的 `reserved` 包含活动请求已写入和尚未写入的位置。`idle_prefix_tokens` 是额外的可回收位置，两项之和不超过逻辑预算。两项都反映位置数，不能换算成实际显存降幅。`prefix_lookups` 只统计带键并开始执行的请求，`prefix_hits` 统计其中命中的次数。用 `python3 tests/prefix_http.py` 可运行真实断连及回收验证。
+
+## 慢客户端和断开
+
+[写入额度](../src/write_window.hpp)从推理线程提交消息之前开始扣，直到写完或释放回调。每条连接最多允许 64 帧、256 KiB 未写完的正文，两项任一超限会关闭该连接。此时 SSE 可能已发出 HTTP 200，不能改成 429。整个服务的未写完帧数、正文总字节、累计超限次数分别是 `pending_frames`、`pending_bytes`、`write_overflows`。模型生成完成与客户端读完是两个事件。
+
+有 Boost 头文件的 Linux 环境可单独测 HTTP，不需要 CUDA。测试使用真实 Asio 连接和模拟输出，覆盖停止阅读、队满、断连后复用。
+
+~~~bash
+cmake -S . -B build-http -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOKENFLOW_SERVER=ON
+cmake --build build-http -j2
+ctest --test-dir build-http -R 'http_pressure|write_window' --output-on-failure
+~~~
+
+已编译 GPU 版且本机 18098 端口空闲时，可用 `python3 tests/lifecycle_http.py` 测 Qwen 在排队、分块预填充和解码阶段断开连接后的资源回收。该测试用单槽和 32 个 token 的单轮预算，结束后自动退出。

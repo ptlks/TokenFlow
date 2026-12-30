@@ -55,7 +55,11 @@ def stream(index, count, start, instruction="Count from 1 to 100.", limit=64):
 
 
 @contextmanager
-def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None):
+def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None,
+             profile=None, slots=4, engine_slots=None, step_tokens=0, prefill_test="",chunk_tokens=64,
+             prefix_tokens=0,prefix_slots=None,prefix_align=True):
+    if trace is not None and profile is not None:
+        raise ValueError("select just one event stream")
     try:
         metrics()
     except ConnectionRefusedError:
@@ -64,8 +68,16 @@ def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None):
         raise RuntimeError("benchmark port is busy")
     with ExitStack() as files:
         log = files.enter_context(Path("build", f"compare-{policy}.log").open("w"))
-        output = files.enter_context(trace.open("x")) if trace is not None else log
-        env = dict(os.environ,TOKENFLOW_TRACE="1" if trace is not None else "0")
+        stream = trace if trace is not None else profile
+        output = files.enter_context(stream.open("x")) if stream is not None else log
+        env = dict(os.environ,TOKENFLOW_TRACE=str(int(trace is not None)),
+                   TOKENFLOW_STEP_TOKENS=str(step_tokens),TOKENFLOW_CHUNK_TOKENS=str(chunk_tokens),
+                   TOKENFLOW_PREFIX_TOKENS=str(prefix_tokens),
+                   TOKENFLOW_PREFIX_ALIGN=str(int(prefix_align)),
+                   TOKENFLOW_PREFIX_SLOTS=str(slots if prefix_slots is None else prefix_slots),
+                   TOKENFLOW_PREFILL_TEST=prefill_test,
+                   TOKENFLOW_PROFILE=str(int(profile is not None)),TOKENFLOW_SLOTS=str(slots),
+                   TOKENFLOW_ENGINE_SLOTS=str(engine_slots if engine_slots is not None else max(slots,4)))
         server = subprocess.Popen(["bash","tools/serve.sh",str(PORT),policy,str(budget),
                                    str(max_queue_ms),admission],stdout=output,stderr=log,env=env)
         try:

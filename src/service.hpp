@@ -2,6 +2,7 @@
 #include "scheduler.hpp"
 #include "admission.hpp"
 #include "telemetry.hpp"
+#include "write_window.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -20,6 +21,7 @@ struct Job {
     Id id{};
     int limit{};
     bool include_usage{};
+    std::string cache_key;
     std::vector<std::string> turns; // user, assistant, ..., user
     std::atomic_bool cancelled{};
     double arrival{};
@@ -28,10 +30,18 @@ struct Job {
 
 struct Channel {
     int budget = 8192;
+    int slots = 4, engine_slots = 4, batch_size = 256;
+    int step_tokens = 0, chunk_tokens = 64;
+    int prefix_limit = 0, prefix_slots = 4, prefix_alignment = 1;
+    std::atomic_int peak_step_tokens{};
+    std::atomic<std::uint64_t> prefill_tokens{}, decode_tokens{};
+    bool profile = false;
+    std::string prefill_test;
     std::string policy;
     Admission admission;
-    const double started = now_ms();
+    double started = now_ms();
     Telemetry telemetry;
+    WriteStats output;
     std::atomic_int reorders{};
     std::atomic_int queue_full{}, queue_expired{}, queue_predicted{};
     std::mutex mutex;

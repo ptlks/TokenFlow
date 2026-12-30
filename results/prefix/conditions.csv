@@ -1,0 +1,5 @@
+trial,mode,name,driver_version,memory.used,temperature.gpu,requests,evictions,max_idle
+1,off,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2544,55,48,0,0
+1,on,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2544,58,48,21,2037
+2,on,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2544,58,48,22,2021
+2,off,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2544,58,48,0,0

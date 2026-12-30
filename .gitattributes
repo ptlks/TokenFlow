@@ -4,3 +4,6 @@
 *.jsonl text eol=lf
 *.csv text eol=lf
 *.trace text eol=lf
+*.steps text eol=lf
+*.pdf binary
+*.png binary

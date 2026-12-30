@@ -1,0 +1,122 @@
+#include "prefix_pool.hpp"
+#include <numeric>
+#include <random>
+#include <stdexcept>
+
+using flow::PrefixPool;
+using Tokens=std::vector<std::int32_t>;
+using Input=PrefixPool::Input;
+using Request=std::array<Input,1>;
+static void check(bool ok) {
+    if (!ok) throw std::runtime_error("prefix invariant");
+}
+
+int main() {
+    std::array<int,8> held{};
+    auto trim=[&](int i,int keep) {
+        check(held[i]>=keep);
+        held[i]=keep;
+        return true;
+    };
+    Tokens a(100,1), b=a;
+    b[61]=2;
+    const Request one={Input{"user",a}};
+    {
+        PrefixPool aligned(1,1024,64);
+        for (int n : {32,63,64,65,128,129,784}) {
+            Tokens prompt(n,1);
+            Request req={Input{"scope",prompt}};
+            aligned.acquire(req,0,trim);
+            held[0]=n;
+            aligned.retire(0,req[0],1024,trim);
+            check(aligned.acquire(req,0,trim)[0].reused==(n-1)/64*64);
+            aligned.retire(0,{},1024,trim);
+        }
+    }
+    PrefixPool pool(2,200);
+    int id=pool.acquire(one,200,trim)[0].slot;
+    held[id]=110;
+    pool.retire(id,one[0],200,trim);
+    check(held[id]==100 && pool.metrics().idle==100);
+    auto hit=pool.acquire(one,200,trim)[0];
+    check(hit.slot==id && hit.reused==99 && held[id]==99 && pool.metrics().idle==0);
+    held[id]=110;
+    pool.retire(id,one[0],200,trim);
+    const Request other={Input{"other",a}};
+    auto miss=pool.acquire(other,200,trim)[0];
+    check(miss.reused==0 && miss.slot!=id && pool.metrics().idle==100);
+    pool.retire(miss.slot,{},200,trim);
+    const Request variant={Input{"user",b}};
+    hit=pool.acquire(variant,0,trim)[0];
+    check(hit.slot==id && hit.reused==61);
+    // Cancellation after a hit must discard every position.
+    pool.retire(hit.slot,{},200,trim);
+    check(held[id]==0 && pool.metrics().idle==0);
+    auto no_key=pool.acquire(one,200,trim)[0];
+    held[no_key.slot]=100;
+    pool.retire(no_key.slot,Input{"",a},200,trim);
+    check(pool.metrics().idle==0);
+
+    // A and B have 61 shared tokens. A greedy assignment would match C
+    // (60 common tokens with each) to A and lose the 99-token exact hit.
+    Tokens c=a;
+    c[60]=3;
+    std::array<Input,2> both={one[0],variant[0]};
+    auto start=pool.acquire(both,0,trim);
+    for (int i=0;i<2;++i) {
+        held[start[i].slot]=100;
+        pool.retire(start[i].slot,both[i],200,trim);
+    }
+    auto opt=pool.acquire(std::array<Input,2>{Input{"user",c},one[0]},0,trim);
+    check(opt[0].reused==60 && opt[1].reused==99);
+    for (int i=0;i<2;++i) {
+        held[opt[i].slot]=100;
+        pool.retire(opt[i].slot,both[i],200,trim);
+    }
+    // No budget for idle prefixes after assigning one request.
+    hit=pool.acquire(one,0,trim)[0];
+    check(hit.reused==99 && pool.metrics().idle==0 && held[1-hit.slot]==0);
+    held[hit.slot]=100;
+    pool.retire(hit.slot,one[0],65,trim);
+    check(pool.metrics().idle==65);
+    auto failure=[&](int i,int) {held[i]=0;return false;};
+    check(pool.acquire(one,0,failure)[0].reused==0);
+    check(pool.metrics().fallbacks==1 && pool.metrics().idle==0);
+
+    // Exhaustively verify the optimum on small random batches against
+    // every permutation, with repeated keys, divergent lengths and misses.
+    std::mt19937 rng(8312);
+    for (int iter=0;iter<800;++iter) {
+        int n=1+rng()%6, width=1+rng()%n;
+        PrefixPool test(n,1024);
+        std::array<Tokens,12> data{};
+        std::array<Input,12> input{};
+        for (int j=0;j<n+width;++j) {
+            data[j].assign(64+rng()%64,1);
+            for (int k=32;k<64;k+=8) data[j][k]=rng()%3;
+            input[j]={rng()%4 ? "one" : "two",data[j]};
+        }
+        auto supply=test.acquire(std::span(input).first(n),0,trim);
+        for (int j=0;j<n;++j) {
+            held[supply[j].slot]=int(data[j].size());
+            test.retire(supply[j].slot,input[j],1024,trim);
+        }
+        auto given=test.acquire(std::span(input).subspan(n,width),32,trim);
+        int score=0;
+        for (int i=0;i<width;++i) score+=given[i].reused;
+        std::vector<int> perm(n);
+        std::iota(perm.begin(),perm.end(),0);
+        int expected=0;
+        do {
+            int value=0;
+            for (int i=0;i<width;++i) if (input[n+i].key==input[perm[i]].key) {
+                auto& query=data[n+i];
+                auto& cached=data[perm[i]];
+                auto common=std::mismatch(query.begin(),query.end()-1,cached.begin(),cached.end());
+                value+=int(common.first-query.begin());
+            }
+            expected=std::max(expected,value);
+        } while (std::next_permutation(perm.begin(),perm.end()));
+        check(score==expected && test.metrics().idle==0);
+    }
+}

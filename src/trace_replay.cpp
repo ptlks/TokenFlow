@@ -1,6 +1,7 @@
-// Offline audit of TF1 and TF2 traces. Future outcomes are read only after the
+// Offline audit of TF1, TF2 and TF3 traces. Future outcomes are read only after the
 // arrival-time estimator and every observed dispatch have been reproduced.
 #include "admission.hpp"
+#include "kv_peak.hpp"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -102,6 +103,7 @@ class Audit {
             j.skips = r.skips;
         }
         clock.push_back(now);
+        live.advance_round(); // F records remove finished sequences before the next decision
     }
 
     void finish(std::istream& in) {
@@ -146,6 +148,7 @@ class Audit {
                 if (!other.dispatched) return {};
                 reuse[a.id] = t + other.end-other.start;
             }
+            s.advance_round();
         }
         return {};
     }
@@ -227,13 +230,17 @@ int main(int argc,char** argv) try {
     require(bool(std::getline(input,line)),"cannot read trace");
     std::istringstream header(line);
     const auto format = read<std::string>(header);
-    require(format=="TF1" || format=="TF2","unknown trace format");
+    require(format=="TF1" || format=="TF2" || format=="TF3","unknown trace format");
     Config cfg{read<int>(header),read<int>(header),Policy::adaptive,read<int>(header),read<double>(header)};
     const int deadline = read<int>(header);
-    if (format=="TF2") {
+    if (format!="TF1") {
         auto protect = read<int>(header);
         require(protect==0 || protect==1,"bad protection flag");
         cfg.protect_ready = protect;
+        if (format=="TF3") {
+            require(read<int>(header)==prompt_chunk,"unsupported chunk size");
+            cfg.peak_reservation = true;
+        }
     }
     Audit audit(cfg,deadline);
     require((header>>std::ws).eof(),"extra header fields");

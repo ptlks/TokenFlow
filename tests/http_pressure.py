@@ -1,0 +1,88 @@
+"""Local transport test for slow readers, disconnect storms and reuse."""
+from contextlib import closing
+import http.client
+import json
+import socket
+import subprocess
+import sys
+import time
+
+
+def connect():
+    return http.client.HTTPConnection("127.0.0.1",port,timeout=5)
+
+
+def send(name):
+    client=connect()
+    try:
+        client.connect()
+        if name=="flood":
+            client.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,1024)
+        client.request("POST","/v1/chat/completions",json.dumps(
+            dict(messages=[dict(role="user",content=name)],stream=True)))
+        return client
+    except BaseException:
+        client.close()
+        raise
+
+
+def wait_for(**expected):
+    deadline=time.monotonic()+8
+    s=None
+    while time.monotonic()<deadline:
+        assert server.poll() is None,server.returncode
+        try:
+            with closing(connect()) as c:
+                c.request("GET","/metrics")
+                s=json.load(c.getresponse())
+        except ConnectionRefusedError:
+            time.sleep(.03)
+            continue
+        if all(s[k]==v for k,v in expected.items()):
+            return s
+        time.sleep(.01)
+    raise AssertionError((s,expected))
+
+
+def reuse():
+    with closing(send("ok")) as c:
+        r=c.getresponse()
+        assert r.status==200 and r.read().endswith(b"[DONE]\n\n")
+
+
+with socket.socket() as tmp:
+    tmp.bind(("127.0.0.1",0))
+    port=tmp.getsockname()[1]
+server=subprocess.Popen([sys.argv[1],str(port)])
+try:
+    wait_for(outstanding=0,write_overflows=0)
+    for i in range(3):
+        with closing(send("flood")):
+            # Deliberately don't read. The stream must close from the server
+            # side, with no need to wait for a remote disconnect.
+            wait_for(write_overflows=i+1,pending_frames=0,pending_bytes=0,outstanding=0)
+            reuse()
+    held=[]
+    try:
+        for _ in range(32):
+            held.append(send("hold"))
+        wait_for(outstanding=32)
+        with closing(send("extra")) as c:
+            r=c.getresponse()
+            assert r.status==429 and json.load(r)["reason"]=="queue_full"
+    finally:
+        for c in held:
+            c.close()
+    wait_for(outstanding=0,queue_full=1,cancelled=35,pending_bytes=0)
+    reuse()
+    wait_for(completed=4,pending_frames=0,pending_bytes=0)
+    print("3 slow streams, 32 disconnects, 1 queue rejection, 4 reuses verified")
+finally:
+    if server.poll() is None:
+        server.terminate()
+    try:
+        assert server.wait(timeout=8)==0
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+        raise

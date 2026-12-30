@@ -31,6 +31,8 @@ polyline{fill:none;stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round;v
 .meter span{position:absolute;left:0;top:0;height:100%;width:0}
 #reserveBar{background:repeating-linear-gradient(-45deg,var(--pale),var(--pale) 4px,#c6d6f5 4px,#c6d6f5 8px)}
 #usedBar{background:var(--blue)}
+#idleBar{background:var(--green)}
+[hidden]{display:none!important}
 dl{margin:12px 0 0}
 dl div{display:flex;justify-content:space-between;gap:6px;border-bottom:1px solid #edf0f1;padding:7px 0}
 dl div:last-child{border:0}
@@ -61,14 +63,24 @@ a{color:var(--blue)}
 </section>
 <section class="panel">
 <div class="row"><h2>KV 缓存位置</h2><small id="budget"></small></div>
-<div class="meter"><span id="reserveBar"></span><span id="usedBar"></span></div>
+<div class="meter"><span id="reserveBar"></span><span id="usedBar"></span><span id="idleBar"></span></div>
 <dl>
 <div><dt class="blue">已写入</dt><dd id="positions">—</dd></div>
 <div><dt>已预留，含已写入</dt><dd id="reserved">—</dd></div>
-<div><dt>可继续分配</dt><dd id="free">—</dd></div>
+<div id="cacheRow" hidden><dt class="green">空闲前缀，可回收</dt><dd id="idle">—</dd></div>
+<div><dt>未占用</dt><dd id="free">—</dd></div>
 <div><dt>历史最高预留</dt><dd id="peak_reserved">—</dd></div>
 </dl>
 <p>按序列逻辑位置计数。浅色斜纹代表预留后还没用到的位置。</p>
+<div id="cachePanel" hidden>
+<div class="row"><h2>会话前缀</h2><small id="prefixPolicy"></small></div>
+<dl>
+<div><dt>命中 / 有会话键的请求</dt><dd id="prefixHits"></dd></div>
+<div><dt>累计跳过的输入 token</dt><dd id="reused"></dd></div>
+<div><dt>淘汰 / 裁剪失败回退</dt><dd id="evictions"></dd></div>
+</dl>
+<p>绿色部分只使用空闲预算。新请求需要空间时可以回收。</p>
+</div>
 </section>
 <section class="panel">
 <div class="row"><h2>服务端延迟 · P95</h2><small id="window">尚无样本</small></div>
@@ -138,7 +150,18 @@ function draw(x){
       "最多接收 32 条未完成请求，包括正在执行的请求。");
   put("active",x.active+" / "+x.slots);
   put("budget","预算 "+x.kv_budget);
-  put("free",x.kv_budget-x.reserved);
+  const idle=x.idle_prefix_tokens||0;
+  put("free",x.kv_budget-x.reserved-idle);
+  $("cachePanel").hidden=$("cacheRow").hidden=!x.prefix_limit;
+  $("idleBar").style.left=100*x.reserved/x.kv_budget+"%";
+  $("idleBar").style.width=100*idle/x.kv_budget+"%";
+  if(x.prefix_limit){
+    put("idle",idle+" / "+x.prefix_limit);
+    put("prefixHits",x.prefix_hits+" / "+x.prefix_lookups);
+    put("prefixPolicy",x.prefix_slots+" 个序列 · 对齐 "+x.prefix_alignment);
+    put("reused",x.reused_prompt_tokens);
+    put("evictions",x.prefix_evictions+" / "+x.prefix_fallbacks);
+  }
   $("reserveBar").style.width=100*x.reserved/x.kv_budget+"%";
   $("usedBar").style.width=100*x.positions/x.kv_budget+"%";
   for(const k of ["queued","completed","positions","reserved","peak_reserved","reorders","bypasses","tokens"])put(k,x[k]);

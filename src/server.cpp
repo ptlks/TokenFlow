@@ -4,6 +4,10 @@
 #include "length.hpp"
 #include "scenarios.hpp"
 #include "dispatch_trace.hpp"
+#include "kv_peak.hpp"
+#include "step_profile.hpp"
+#include "token_plan.hpp"
+#include "prefix_pool.hpp"
 #include <boost/json.hpp>
 #include <array>
 #include <map>
@@ -20,6 +24,8 @@ struct State {
     std::string pending{};
     double admitted{}, first{}, last{};
     int visible{};
+    int reused{};
+    bool keep_prefix{};
     LengthHistory::Estimate length{};
     double cap_ms{}, median_ms{}, mean_ms{};
     double remaining32{};
@@ -84,31 +90,46 @@ std::string complete_bytes(std::string& buffer, bool last) {
 
 void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config config) {
     Scheduler scheduler(config);
-    Online predictor;
+    Online predictor(bus.step_tokens,bus.chunk_tokens);
     LengthHistory lengths;
     auto vocab = llama_model_get_vocab(model);
     auto batch = own<llama_batch_ext_free>(llama_batch_ext_init(ctx));
     auto greedy = own<llama_sampler_free>(llama_sampler_init_greedy());
-    std::array<bool,4> taken{};
+    PrefixPool prefixes(bus.prefix_slots,bus.prefix_limit,bus.prefix_alignment);
+    auto trim = [&](int slot,int keep) {
+        if (keep>0) {
+            auto mem=llama_get_memory(ctx);
+            if (llama_memory_seq_rm(mem,slot,keep,-1) &&
+                llama_memory_seq_pos_min(mem,slot)==0 &&
+                llama_memory_seq_pos_max(mem,slot)==keep-1) return true;
+        }
+        release(ctx,slot);
+        return !keep;
+    };
     std::map<Id,State> requests;
     auto publish = [&] {
         int positions = 0;
         for (const auto& req : scheduler.active()) positions += requests.at(req.id).pos;
-        bus.telemetry.update(int(scheduler.active().size()),scheduler.used(),positions);
+        // Readers must not combine a new reservation with an old idle balance.
+        bus.telemetry.update(int(scheduler.active().size()),scheduler.used(),positions,prefixes.metrics());
     };
     auto retire = [&](Id id) {
         auto& state = requests.at(id);
-        if (state.slot >= 0) {
-            release(ctx,state.slot);
-            taken[state.slot] = false;
-        }
         scheduler.remove(id);
+        if (state.slot >= 0) {
+            PrefixPool::Input cached{};
+            if (state.keep_prefix) cached={state.job->cache_key,state.input};
+            prefixes.retire(state.slot,cached,config.capacity-scheduler.used(),trim);
+        }
         requests.erase(id);
         publish();
         --bus.outstanding;
     };
     const auto gate = bus.admission;
     std::optional<DispatchTrace> trace;
+    std::optional<StepProfile> profile;
+    if (bus.profile) profile.emplace(bus);
+    const bool whole_prompt = bus.prefill_test=="whole";
     if (DispatchTrace::enabled()) trace.emplace(bus.started,config,gate);
     auto reject = [&](const State& state, double now, bool early) {
         json::object error{{"error","queue wait limit"}, {"max_queue_ms",gate.limit_ms},
@@ -149,6 +170,8 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 bus.inbox.pop_front();
             }
         }
+        StepProfile::Frame times;
+        if (profile) profile->start(times);
         // Remove disconnected clients before making a copy for admission.
         std::vector<Id> finished;
         for (auto& [id,state] : requests) {
@@ -179,7 +202,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 --bus.outstanding;
                 continue;
             }
-            int width = std::min(4,1+int(scheduler.active().size()));
+            int width = std::min(config.slots,1+int(scheduler.active().size()));
             auto estimate = predictor.predict(length,job->limit,0,0,width);
             if (estimate.late) ++bus.calibrated;
             State state{job,std::move(input)};
@@ -261,10 +284,33 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         }
         for (auto id : finished) retire(id);
         finished.clear();
+        if (profile) times.decision = now_ms();
         scheduler.step(decision_ms);
+        if (profile) times.chosen = now_ms();
         if (trace) trace->step(decision_ms,scheduler);
         auto& active = scheduler.active();
         int width = active.size();
+        // The scheduler reserves full prompts. Assign idle sequences first,
+        // then divide this step's budget using only the remaining suffixes.
+        std::array<PrefixPool::Input,8> needs{};
+        std::array<State*,8> fresh{};
+        int n=0;
+        for (const auto& req:active) {
+            auto& state=requests.at(req.id);
+            if (state.slot>=0) continue;
+            needs[n]={state.job->cache_key,state.input};
+            fresh[n++]=&state;
+        }
+        if (n) {
+            auto grants=prefixes.acquire(std::span(needs).first(n),config.capacity-scheduler.used(),trim);
+            for (int i=0;i<n;++i) {
+                auto& state=*fresh[i];
+                state.admitted=decision_ms;
+                state.slot=grants[i].slot;
+                state.pos=state.reused=grants[i].reused;
+                if (gate.mode!=Gate::off) state.job->send(200,": accepted\n\n",false);
+            }
+        }
         publish();
         bus.bypasses = scheduler.metrics().bypasses;
         bus.reorders = scheduler.metrics().reorders;
@@ -274,18 +320,37 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         if (!width) continue;
         llama_batch_ext_clear(batch.get());
         bool prefill = false;
+        std::array<int,8> planned{};
+        if (bus.step_tokens) {
+            std::array<int,8> left{};
+            for (int i=0; i<width; ++i)
+                left[i]=std::max(0,active[i].prompt-requests.at(active[i].id).pos);
+            planned=plan_tokens(std::span(left).first(width),bus.step_tokens,bus.steps.load());
+        }
+        int seq=0;
         for (auto& req : active) {
             auto& state = requests.at(req.id);
-            if (state.slot < 0) {
-                state.admitted = decision_ms;
-                if (gate.mode != Gate::off) state.job->send(200,": accepted\n\n",false);
-                state.slot = std::find(taken.begin(),taken.end(),false)-taken.begin();
-                taken.at(state.slot) = true;
-            }
             state.row = -1;
             int left = req.prompt - state.pos;
             prefill |= left > 0;
-            int count = left>0 ? std::min(64,left) : 1;
+            int count = bus.step_tokens ? planned[seq] :
+                (left>0 ? (whole_prompt ? left : std::min(bus.chunk_tokens,left)) : 1);
+            if (left>0) times.prefill+=count;
+            else ++times.decode;
+            if (profile) {
+                times.ids[seq]=req.id;
+                times.grants[seq]=left>0 ? count : -1;
+                times.low = times.low ? std::min(times.low,req.id) : req.id;
+                times.high = std::max(times.high,req.id);
+                times.positions += state.pos+count;
+            }
+            ++seq;
+            // The peak bound relies on exactly one chunk or decode token
+            // per active sequence. Fail before feeding a mismatched batch.
+            if (config.peak_reservation &&
+                (state.pos != kv_positions(req,req.progress) ||
+                 state.pos+count != kv_positions(req,req.progress+1)))
+                throw std::logic_error("unexpected sequence progress");
             for (int index=0; index<count; ++index) {
                 auto token = left>0 ? state.input[state.pos] : state.next;
                 int row = llama_batch_ext_add_token(batch.get(),state.slot,token);
@@ -298,11 +363,18 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 }
             }
         }
+        if (profile) { times.width=width; times.reserved=scheduler.used(); }
         double started = now_ms();
         int status = llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch.get());
         if (status) throw std::runtime_error("process error "+std::to_string(status));
         llama_synchronize(ctx);
-        predictor.observe(width,prefill,now_ms()-started);
+        const double synced = now_ms();
+        if (profile) { times.process=started; times.synchronized=synced; }
+        predictor.observe(width,prefill,synced-started);
+        bus.prefill_tokens+=times.prefill;
+        bus.decode_tokens+=times.decode;
+        const int step=times.prefill+times.decode;
+        if (step>bus.peak_step_tokens) bus.peak_step_tokens=step;
         publish();
         ++bus.steps;
         for (auto& req : active) {
@@ -345,6 +417,11 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 stats["predicted_steps"] = state.length.steps;
                 stats["support"] = state.length.at_risk;
                 state.queue_fields(stats);
+                if (profile) stats["profile_id"] = req.id;
+                if (bus.prefix_limit) {
+                    stats["reused_prompt_tokens"]=state.reused;
+                    state.keep_prefix=!state.job->cache_key.empty() && !state.job->cancelled;
+                }
                 if (state.remaining32) stats["remaining32"] = state.remaining32;
                 if (sample.tpot_ms) stats["tpot_ms"] = *sample.tpot_ms;
                 auto tail = frame(req.id,"",eos ? "stop" : "length",std::move(stats));
@@ -362,9 +439,24 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             }
         }
         for (auto id : finished) retire(id);
+        scheduler.advance_round();
+        if (profile) profile->emit(times);
     }
+    if (profile) std::cout << "Z " << bus.steps.load() << ' ' << bus.completed.load()
+                           << ' ' << bus.cancelled.load() << std::endl;
     if (trace) std::cout << "Z " << bus.completed.load() << ' ' << bus.queue_expired.load()
                          << ' ' << bus.cancelled.load() << std::endl;
+}
+
+int env_int(const char* key,int fallback,int low,int high) {
+    const auto raw=std::getenv(key);
+    if (!raw) return fallback;
+    std::string s=raw;
+    if (s.empty() || s.size()>5 || s.find_first_not_of("0123456789")!=std::string::npos)
+        throw std::invalid_argument(key);
+    const int n=std::stoi(s);
+    if (n<low || n>high) throw std::invalid_argument(key);
+    return n;
 }
 
 int main(int argc,char** argv) try {
@@ -382,8 +474,50 @@ int main(int argc,char** argv) try {
         {"sjf",Policy::sjf},{"hrrn",Policy::hrrn},{"guarded",Policy::guarded},{"fixed",Policy::guarded},
         {"cooldown",Policy::guarded},{"bounded",Policy::bounded},
         {"adaptive",Policy::adaptive},{"adaptive-cap",Policy::adaptive},
-        {"adaptive-one",Policy::adaptive},{"adaptive-turn",Policy::adaptive}};
+        {"adaptive-one",Policy::adaptive},{"adaptive-turn",Policy::adaptive},
+        {"adaptive-peak",Policy::adaptive}};
     auto policy = policies.at(argv[4]);
+    Channel bus;
+    bus.slots=env_int("TOKENFLOW_SLOTS",4,1,8);
+    bus.engine_slots=env_int("TOKENFLOW_ENGINE_SLOTS",std::max(4,bus.slots),bus.slots,8);
+    bus.batch_size=std::max(256,bus.engine_slots*prompt_chunk);
+    bus.profile=env_int("TOKENFLOW_PROFILE",0,0,1);
+    bus.prefix_limit=env_int("TOKENFLOW_PREFIX_TOKENS",0,0,capacity);
+    if (bus.prefix_limit && env_int("TOKENFLOW_PREFIX_ALIGN",1,0,1))
+        bus.prefix_alignment=bus.chunk_tokens;
+    // Extra engine sequence IDs can retain idle KV. They never raise the
+    // scheduler's active limit and cannot consume the next job's reservation.
+    bus.prefix_slots=env_int("TOKENFLOW_PREFIX_SLOTS",bus.slots,bus.slots,
+                             bus.prefix_limit ? bus.engine_slots : bus.slots);
+    if (bus.prefix_limit && (bus.prefix_limit<PrefixPool::minimum || DispatchTrace::enabled() ||
+            bus.profile || std::string_view(argv[4])=="adaptive-peak"))
+        throw std::invalid_argument("prefix cache requires >=32 positions, fixed KV reservation and tracing off");
+    bus.step_tokens=env_int("TOKENFLOW_STEP_TOKENS",0,0,bus.batch_size);
+    bus.chunk_tokens=env_int("TOKENFLOW_CHUNK_TOKENS",prompt_chunk,1,prompt_chunk);
+    if (bus.chunk_tokens!=prompt_chunk && (bus.step_tokens || DispatchTrace::enabled() ||
+            std::string_view(argv[4])=="adaptive-peak"))
+        throw std::invalid_argument("custom chunk conflicts with shared budget, peak or dispatch replay");
+    if (const auto mode=std::getenv("TOKENFLOW_PREFILL_TEST"); mode && *mode) {
+        bus.prefill_test=mode;
+        const bool original = (bus.prefill_test=="whole" || bus.prefill_test=="fixed" ||
+                               bus.prefill_test=="shared") && bus.chunk_tokens==prompt_chunk &&
+                               bus.step_tokens==(bus.prefill_test=="shared" ? 64 : 0);
+        if (!bus.profile || policy!=Policy::fcfs || admission.mode!=Gate::off ||
+            bus.slots!=4 || bus.engine_slots!=4 || capacity!=8192 ||
+            (!original && bus.prefill_test!="allocation"))
+            throw std::invalid_argument("invalid prefill comparison settings");
+        // Identical allocation for all arms. With full reservation, even a
+        // batch of entirely new prompts fits into the 8192-position pool.
+        bus.batch_size=8192;
+    }
+    if (bus.step_tokens && bus.step_tokens<bus.slots)
+        throw std::invalid_argument("at least one token per active slot required");
+    if (bus.step_tokens && (DispatchTrace::enabled() || std::string_view(argv[4])=="adaptive-peak"))
+        throw std::invalid_argument("peak reservations and dispatch replay require fixed prompt chunks");
+    if (DispatchTrace::enabled() && (bus.profile || bus.slots>4))
+        throw std::invalid_argument("dispatch tracing needs <=4 slots and profiling off");
+    if (std::string_view(argv[4])=="adaptive-peak" && bus.slots>4)
+        throw std::invalid_argument("adaptive-peak supports up to four slots");
     int port = std::stoi(argv[3]);
     if (port<1 || port>65535) throw std::invalid_argument("port");
     ggml_backend_load_all_from_path(argv[2]);
@@ -394,24 +528,26 @@ int main(int argc,char** argv) try {
     auto model = own<llama_model_free>(llama_model_load_from_file(argv[1], params));
     auto options = llama_context_default_params();
     options.n_ctx = 8192;
-    options.n_seq_max = 4;
+    options.n_seq_max = bus.engine_slots;
     options.kv_unified = true;
-    options.n_batch = 256;
-    options.n_ubatch = 256;
+    options.n_batch = bus.batch_size;
+    options.n_ubatch = bus.prefill_test.empty() ? bus.batch_size : 2048;
     auto context = own<llama_free>(llama_init_from_model(model.get(), options));
     auto ctx = context.get();
 
 
-    if (llama_n_ctx_seq(ctx)<4096 || llama_n_ctx(ctx)<8192 || llama_n_batch(ctx)<256 ||
-        llama_n_seq_max(ctx)<4) throw std::runtime_error("unexpected context limits");
-    Channel bus;
+    if (llama_n_ctx_seq(ctx)<4096 || llama_n_ctx(ctx)<8192 || llama_n_batch(ctx)<unsigned(bus.batch_size) ||
+        llama_n_ubatch(ctx)<options.n_ubatch || llama_n_seq_max(ctx)<unsigned(bus.engine_slots))
+        throw std::runtime_error("unexpected context limits");
+    bus.started = now_ms();
     std::string name = argv[4];
     bus.budget = capacity;
     bus.policy = name;
     bus.admission = admission;
-    Config config{capacity,4,policy,4,2000,name!="fixed",name=="cooldown"};
+    Config config{capacity,bus.slots,policy,4,2000,name!="fixed",name=="cooldown"};
     config.use_length_history = name != "adaptive-cap";
-    config.protect_ready = name=="adaptive-turn";
+    config.peak_reservation = name=="adaptive-peak";
+    config.protect_ready = name=="adaptive-turn" || config.peak_reservation;
     if (name=="adaptive-one") config.skip_limit = 1;
     serve(bus,port,[&]{infer(bus,ctx,model.get(),config);});
     context.reset();

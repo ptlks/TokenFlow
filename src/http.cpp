@@ -20,7 +20,12 @@ class Session : public std::enable_shared_from_this<Session> {
     beast::flat_buffer buffer;
     http::request_parser<http::string_body> parser;
     std::weak_ptr<Job> pending;
-    std::deque<std::string> writes;
+    struct Write {
+        std::string body;
+        WriteWindow::Credit credit;
+    };
+    WriteWindow window;
+    std::deque<Write> writes;
     char byte{};
     bool done = false, closed = false, started = false;
     inline static Id counter = 0;
@@ -28,6 +33,7 @@ class Session : public std::enable_shared_from_this<Session> {
     void close() {
         if (closed) return;
         closed = true;
+        window.stop();
         if (auto job = pending.lock()) job->cancelled = true;
         beast::error_code ignored;
         stream.socket().close(ignored);
@@ -35,7 +41,7 @@ class Session : public std::enable_shared_from_this<Session> {
 
     void flush() {
         stream.expires_after(std::chrono::seconds(15));
-        net::async_write(stream,net::buffer(writes.front()),
+        net::async_write(stream,net::buffer(writes.front().body),
             [self=shared_from_this()](beast::error_code error,std::size_t) {
                 if (error) return self->close();
                 self->writes.pop_front();
@@ -44,9 +50,9 @@ class Session : public std::enable_shared_from_this<Session> {
             });
     }
 
-    void output(int status, std::string body, bool last, bool html = false) {
+    void output(int status, std::string body, bool last, bool html = false,
+                WriteWindow::Credit credit = {}) {
         if (closed || done) return;
-        if (writes.size() >= 64) return close();
         if (!started) {
             std::string type = html ? "text/html" : status == 200 && !last ? "text/event-stream" : "application/json";
             body = "HTTP/1.1 " + std::to_string(status) + (status==200 ? " OK" : " Error") +
@@ -54,7 +60,7 @@ class Session : public std::enable_shared_from_this<Session> {
             started = true;
         }
         done = last;
-        writes.push_back(std::move(body));
+        writes.push_back({std::move(body),std::move(credit)});
         if (writes.size() == 1) flush();
     }
 
@@ -71,7 +77,17 @@ class Session : public std::enable_shared_from_this<Session> {
             int outstanding = std::max(bus.outstanding.load(),live.active);
             json::object stats{
                 {"kv_budget",bus.budget}, {"multi_turn",true},
-                {"policy",bus.policy}, {"uptime_ms",now_ms()-bus.started}, {"slots",4},
+                {"policy",bus.policy}, {"uptime_ms",now_ms()-bus.started}, {"slots",bus.slots},
+                {"engine_slots",bus.engine_slots},{"max_batch_tokens",bus.batch_size},{"profiling",bus.profile},
+                {"step_token_budget",bus.step_tokens},{"peak_step_tokens",bus.peak_step_tokens.load()},
+                {"prefill_test",bus.prefill_test},{"chunk_tokens",bus.chunk_tokens},
+                {"prefix_limit",bus.prefix_limit},{"prefix_slots",bus.prefix_slots},
+                {"prefix_alignment",bus.prefix_alignment},
+                {"idle_prefix_tokens",live.prefixes.idle},
+                {"prefix_lookups",live.prefixes.lookups},{"prefix_hits",live.prefixes.hits},
+                {"reused_prompt_tokens",live.prefixes.reused},
+                {"prefix_evictions",live.prefixes.evictions},{"prefix_fallbacks",live.prefixes.fallbacks},
+                {"prefill_tokens",bus.prefill_tokens.load()},{"decode_tokens",bus.decode_tokens.load()},
                 {"admission",bus.admission.name()}, {"max_queue_ms",bus.admission.limit_ms},
                 {"queue_full",bus.queue_full.load()}, {"queue_expired",bus.queue_expired.load()},
                 {"queue_predicted",bus.queue_predicted.load()},
@@ -84,6 +100,8 @@ class Session : public std::enable_shared_from_this<Session> {
                     {"first_token_p95_ms",optional(snapshot.first_token_p95)},
                     {"tpot_p95_ms",optional(snapshot.tpot_p95)}}},
                 {"completed",bus.completed.load()}, {"cancelled",bus.cancelled.load()},
+                {"pending_frames",bus.output.frames.load()}, {"pending_bytes",bus.output.bytes.load()},
+                {"write_overflows",bus.output.overflows.load()},
                 {"rejected",bus.rejected.load()}, {"steps",bus.steps.load()},
                 {"tokens",bus.tokens.load()}, {"bypasses",bus.bypasses.load()},
                 {"reorders",bus.reorders.load()},
@@ -113,6 +131,13 @@ class Session : public std::enable_shared_from_this<Session> {
             auto limit = body.as_object().contains("max_tokens") ? body.at("max_tokens").as_int64() : 128;
             if (limit<1 || limit>512) throw std::invalid_argument("range");
             job->limit = int(limit);
+            if (auto key=body.as_object().if_contains("prompt_cache_key"); key && !key->is_null()) {
+                auto& s=key->as_string();
+                if (s.empty() || s.size()>96 || s.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=s.npos)
+                    return output(400,R"({"error":"invalid prompt_cache_key"})",true);
+                if (bus.prefix_limit) job->cache_key.assign(s.data(),s.size());
+            }
             if (auto options = body.as_object().if_contains("stream_options"); options && !options->is_null()) {
                 if (auto usage = options->as_object().if_contains("include_usage"))
                     job->include_usage = usage->as_bool();
@@ -130,9 +155,21 @@ class Session : public std::enable_shared_from_this<Session> {
         job->arrival = now_ms();
         pending = job;
         auto self = shared_from_this();
-        job->send = [self,executor=stream.get_executor()](int code,std::string msg,bool last) {
-            net::post(executor,[self,code,data=std::move(msg),last]() mutable {
-                self->output(code,std::move(data),last);
+        job->send = [self,owner=std::weak_ptr<Job>(job),executor=stream.get_executor()]
+                    (int code,std::string msg,bool last) {
+            auto credit=self->window.acquire(msg.size());
+            if (!credit) {
+                if (self->window.stop()) {
+                    ++self->bus.output.overflows;
+                    if (auto item=owner.lock()) item->cancelled=true;
+                    // The client may have already received an SSE 200 header.
+                    // Close only this stream and never block the inference worker.
+                    net::post(executor,[self]{self->close();});
+                }
+                return;
+            }
+            net::post(executor,[self,code,data=std::move(msg),last,credit=std::move(credit)]() mutable {
+                self->output(code,std::move(data),last,false,std::move(credit));
             });
         };
         stream.expires_never();
@@ -146,7 +183,7 @@ class Session : public std::enable_shared_from_this<Session> {
         bus.ready.notify_one();
     }
 public:
-    Session(tcp::socket socket,Channel& channel) : stream(std::move(socket)),bus(channel) {}
+    Session(tcp::socket socket,Channel& channel) : stream(std::move(socket)),bus(channel),window(bus.output) {}
     void start() {
         stream.expires_after(std::chrono::seconds(10));
         parser.body_limit(65536);

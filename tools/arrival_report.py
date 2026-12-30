@@ -44,7 +44,7 @@ def validate(records, prompts, order=ORDER, *, budget=CONFIG["budget"]):
             if (s.get("status") != 200 or not s.get("ok") or s["prompt"]!=prompt
                     or not 0 <= s["wait_ms"] <= s["e2e_ms"]
                     or not 0 < s["ttft_ms"] <= s["e2e_ms"]
-                    or not 0 <= s["skips"] <= {"adaptive":4,"adaptive-turn":4,
+                or not 0 <= s["skips"] <= {"adaptive":4,"adaptive-turn":4,"adaptive-peak":4,
                                                "adaptive-one":1}.get(b["policy"],0)):
                 raise ValueError("invalid stream or scheduling result")
             if (s["finish"]=="length" and s["tokens"]==limit or

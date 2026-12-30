@@ -1,4 +1,5 @@
 #pragma once
+#include "prefix_pool.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,6 +19,7 @@ public:
     struct Load {
         int active{}, reserved{}, positions{};
         int peak{}, peak_reserved{}, peak_positions{};
+        PrefixPool::Stats prefixes{};
     };
     struct Snapshot {
         Load load{};
@@ -25,10 +27,10 @@ public:
         std::optional<double> wait_p95, service_p95, first_token_p95, tpot_p95;
     };
 
-    void update(int active, int reserved, int positions) {
+    void update(int active, int reserved, int positions, PrefixPool::Stats prefixes={}) {
         std::lock_guard guard(mutex);
         load = {active, reserved, positions, std::max(load.peak, active),
-                std::max(load.peak_reserved, reserved), std::max(load.peak_positions, positions)};
+                std::max(load.peak_reserved, reserved), std::max(load.peak_positions, positions),prefixes};
     }
 
     void finish(Completion item) {

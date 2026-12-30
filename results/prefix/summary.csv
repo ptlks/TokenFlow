@@ -1,0 +1,5 @@
+stage,n,hits,prompt_tokens,reused_tokens,evaluated_tokens,same_output,off_median_ms,on_median_ms,saved_median_ms,faster
+initial,24,0,9506,0,9506,24,106.327,109.023,-2.264,7
+followup,24,24,16169,9506,6663,19,172.527,89.051,94.55,24
+repeat,24,24,16169,16145,24,17,170.842,11.674,159.512,24
+other,24,0,16169,0,16169,24,173.099,181.158,-8.202,4

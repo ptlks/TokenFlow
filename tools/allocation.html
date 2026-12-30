@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenFlow · 分块分配回放</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#183340;background:#f6f8f8;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1060px;margin:auto;padding:24px 24px 50px}header,nav,footer,.keys,.label,.case{display:flex;align-items:center;justify-content:space-between;gap:14px}
+header{color:#096b60;font-weight:650;font-size:14px;padding-bottom:12px;border-bottom:1px solid #c7d8d7}
+p,h1,h2{margin:0}h1{font-size:clamp(23px,3.3vw,32px);margin:21px 0 7px;line-height:1.4}p,small,footer{color:#48626e}h2{font-size:18px}
+nav{margin:22px 0;flex-wrap:wrap}nav label{font-weight:600;display:flex;align-items:center;gap:8px}
+select,button{color:inherit;cursor:pointer;font:inherit;background:white;border:1px solid #b5cacc;border-radius:6px;padding:5px 10px}
+.case{flex-wrap:wrap;padding-bottom:12px}.case strong{font-size:17px}
+section{margin:12px 0 24px;padding:20px 22px;border:1px solid #d2dfdf;border-radius:10px;background:white}
+.keys{justify-content:start;font-size:13px;flex-wrap:wrap}.keys span:before{content:"";display:inline-block;width:11px;height:11px;margin-right:5px;background:var(--ink);border-radius:2px}
+.label{padding:10px 0;border-bottom:1px solid #e2ebeb;font-size:14px;flex-wrap:wrap}
+input{accent-color:#087063;flex:1;min-width:90px}
+.line{display:grid;grid-template-columns:94px 1fr 196px;align-items:center;gap:12px;margin:17px 0}
+.line>strong{font-size:15px}.plot{height:82px;display:flex;align-items:flex-end;gap:2px;box-shadow:inset 0 -1px #b7cacb;background:linear-gradient(transparent 49.8%,#e3ebed 50%,#e3ebed 51%,transparent 51.2%)}
+.plot button{display:flex;flex-direction:column-reverse;flex:1;border:0;border-radius:1px;padding:0;height:100%;position:relative;min-width:0;background:transparent}
+.plot .active{background:#fff0be;outline:1px solid #d1a13b}.plot i{display:block;width:100%}
+.a{background:#116c68}.b{background:#d08b34}.d{background:#546baf}
+.read{font-size:14px;line-height:1.75}.read b{display:block;color:#07685e}.read span{display:block;font-size:13px;color:#49626f}
+table{font-size:14px;width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:8px 0 12px}td,th{text-align:right;padding:9px;border-bottom:1px solid #e0e8e9}td:first-child,th:first-child{text-align:left;padding-left:0}th{font-weight:500;color:#4c6471}
+td:last-child,th:last-child{padding-right:0}tr:last-child td{font-weight:bold;color:#086a5e}
+footer{font-size:13px;flex-wrap:wrap}a{color:#086a5e}
+@media(max-width:780px){main{padding:15px 11px}section{padding:14px 12px}.line{display:flex;flex-wrap:wrap;gap:5px;border-bottom:1px solid #e0e8e9;padding-bottom:10px}.plot{order:3;flex-basis:100%;height:66px}.read{flex:1;text-align:right;font-size:13px}.read span{font-size:12px}.keys,nav{gap:8px}.case{gap:5px}nav label,select,table{font-size:13px}th,td{padding:6px 3px}#summary th:nth-child(2),#summary td:nth-child(2){display:none}.label{gap:8px}select{padding:5px}h2{font-size:16px}}
+</style></head>
+<body><main><header>TokenFlow　/　单步分配回放<button id="reset">恢复初始值</button></header>
+<h1>短输入读完，空出来的位置给了谁？</h1>
+<p>两条回答正在生成。切换新输入的组合，观察每次调用模型时，各条输入实际处理了多少个 token。</p>
+<nav>
+<label>新输入<select id="shape"><option value="mixed">一长一短</option><option value="pair">两条长输入</option><option value="solo">一条长输入</option></select></label>
+<label>来源<select id="family"><option value="synthetic">合成输入</option><option value="oasst">OASST1 多轮对话</option></select></label>
+<label>轮次<select id="trial"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+<label>回放<select id="episode"><option>1</option><option>2</option><option>3</option></select></label>
+</nav>
+<section><div class="case"><strong id="length"></strong><div class="keys"><span style="--ink:#116c68">输入一</span><span id="other" style="--ink:#d08b34">输入二</span><span style="--ink:#546baf">解码</span></div></div>
+<div class="label"><label for="step">第 <b id="num"></b> 次调用</label><input type="range" min="1" max="30" value="5" id="step"><small>横轴按调用次数对齐</small></div>
+<div id="lines"></div>
+<p id="hint"></p>
+<small>每根柱子对应一次含新输入的调用，纵轴上限统一为 132 个 token。右侧耗时只包含模型调用及同步。点击柱子或拖动滑块可逐步查看。</small></section>
+<section><h2>已有回答停多久，新问题等多久？</h2>
+<table><thead><tr><th>分配方式</th><th>输入调用次数</th><th>最长停顿 / ms</th><th>全部出字 / ms</th></tr></thead><tbody id="result"></tbody></table>
+<small>本次突发的实测值。最长停顿取新问题发出后 1 秒内结束的背景输出间隔。全部出字从第一条新输入发出算到所有新输入都收到首字。</small></section>
+<section id="summary"><h2>相同来源和组合的 12 次突发</h2>
+<table><thead><tr><th>分配方式</th><th>调用次数中位数</th><th>停顿中位数 / ms</th><th>等出字中位数 / ms</th></tr></thead><tbody id="medians"></tbody></table>
+<small>轮次和回放选择仅改变上方单次记录。合成输入与真实对话分开汇总。两条背景流始终使用数数任务。</small></section>
+<footer>Qwen2.5-3B-Instruct Q4_K_M · RTX 4070 Laptop · 4 个执行槽 <a href="bursts.csv">逐次数据 CSV</a></footer>
+</main><script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id), arms={fixed64:"每条 64",fixed32:"每条 32",fixed31:"每条 31",shared64:"全批共享 64"};
+const names=Object.keys(arms),fields=["shape","family","trial","episode"];
+function med(a){a.sort((a,b)=>a-b);return (a[a.length/2-1]+a[a.length/2])/2}
+function cells(arm,n,g,w){return '<tr><td>'+arms[arm]+'</td><td>'+n+'</td><td>'+g.toFixed(1)+'</td><td>'+w.toFixed(1)+'</td></tr>'}
+let rows=[],cursor=4;
+function render(){
+ const subset=data.filter(d=>d.family===$("family").value && d.shape===$("shape").value);
+ const chosen=subset.filter(d=>d.trial===+$("trial").value && d.episode===+$("episode").value);
+ rows=names.map(a=>chosen.find(r=>r.arm===a));
+ const first=rows[0],width=Math.max(...rows.map(d=>d.plan.length));
+ $("length").textContent=first.input1+(first.input2?" + "+first.input2:"")+" 个输入 token";
+ $("other").hidden=!first.input2;
+ $("step").max=width;
+ $("lines").innerHTML=rows.map(d=>{
+  let columns="";
+  for(let i=0;i<width;i++){
+   const s=d.plan[i];
+   const label=arms[d.arm]+" 第 "+(i+1)+" 次"+(s?"，"+s.slice(0,3).join(" + "):" 已完成");
+   columns+='<button data-index="'+i+'" title="'+label+'" aria-label="'+label+'">'+
+   (s?s.slice(0,3).map((n,k)=>'<i class="'+"abd"[k]+'" style="height:'+100*n/132+'%"></i>').join(""):"")+'</button>';
+  }
+  return '<div class="line"><strong>'+arms[d.arm]+'</strong><div class="plot">'+columns+'</div><div class="read"></div></div>'
+ }).join("");
+ $("result").innerHTML=rows.map(d=>cells(d.arm,d.plan.length,d.max_itl_ms,d.until_all_ms)).join("");
+ $("medians").innerHTML=names.map(a=>{
+  const run=subset.filter(d=>d.arm===a);
+  return cells(a,med(run.map(d=>d.plan.length)),med(run.map(d=>d.max_itl_ms)),med(run.map(d=>d.until_all_ms)))
+ }).join("");
+ $("hint").textContent=({mixed:"看全批共享 64 那行。橙色部分减少后，绿色部分还能继续增长。",pair:"两条输入都足够长时，两个解码各占一个位置，剩下 62 个位置通常平分。",solo:"只来一条输入时，解码以外的位置都可以给它。"})[first.shape];
+ highlight();
+}
+function highlight(){
+ cursor=Math.min(cursor,+$("step").max-1);$("step").value=cursor+1;$("num").textContent=cursor+1;
+ document.querySelectorAll(".line").forEach((el,i)=>{
+  const s=rows[i].plan[cursor];
+  el.querySelectorAll("button").forEach((b,j)=>b.classList.toggle("active",j===cursor));
+  el.querySelector(".read").innerHTML=s?"<b>"+s.slice(0,3).join(" + ")+" = "+(s[0]+s[1]+s[2])+"</b><span>模型 "+s[3].toFixed(2)+" ms · 共 "+rows[i].plan.length+" 次</span>":"已读完 · 共 "+rows[i].plan.length+" 次";
+ });
+}
+$("step").oninput=e=>{cursor=+e.target.value-1;highlight()};
+$("lines").onclick=e=>{const b=e.target.closest("button");if(b){cursor=+b.dataset.index;highlight()}};
+fields.forEach(k=>$(k).onchange=render);
+$("reset").onclick=()=>{fields.forEach(k=>$(k).selectedIndex=0);cursor=4;render()};
+render();
+</script></body></html>

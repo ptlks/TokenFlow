@@ -15,6 +15,7 @@ struct Request {
     double early;
     double late;
     int skips = 0;
+    int progress = 0; // successful model rounds since admission, for peak reservations
     int reserve() const { return prompt + limit; }
 };
 
@@ -28,6 +29,7 @@ struct Config {
     bool cooldown = false;
     bool use_length_history = true;
     bool protect_ready = false;
+    bool peak_reservation = false;
 };
 
 struct Stats {
@@ -52,6 +54,7 @@ class Scheduler {
     void close_record();
     void admit(std::size_t index);
     bool safe(const Request& candidate) const;
+    bool fits(const Request& candidate, int free) const;
     std::size_t choose(double now, int free) const;
     std::size_t adaptive_choice(double now, int free) const;
 public:
@@ -60,6 +63,8 @@ public:
     bool remove(Id id);
     void update(Id id, double early);
     void step(double now);
+    // Call once per successful synchronous model batch, never on a mere poll.
+    void advance_round();
     int used() const;
     const auto& active() const { return running; }
     const auto& waiting() const { return queue; }

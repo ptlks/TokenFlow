@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 
 from admission_report import summarize
+from kv_audit import audit as audit_kv
 from arrival_report import validate as validate_arrivals
 from mixed_report import rounded, write_csv
 from scenario_report import conditions
@@ -55,10 +56,15 @@ def match(b,log,rows):
     events = log.splitlines()
     budget = b["config"]["budget"]
     skip_limit = 1 if b["policy"]=="adaptive-one" else 4
-    protected = int(b["policy"]=="adaptive-turn")
+    elastic = b["policy"]=="adaptive-peak"
+    protected = int(elastic or b["policy"]=="adaptive-turn")
     expected = f"TF2 {budget} 4 {skip_limit} 2000 2000 {protected}"
+    if elastic:
+        expected = f"TF3 {budget} 4 4 2000 2000 1 64"
     if events[0]!=expected and not (b["policy"]=="adaptive" and events[0]==f"TF1 {budget} 4 4 2000 2000"):
         raise ValueError("unexpected trace settings")
+    if elastic:
+        displaced,_,_ = audit_kv(log,rows,budget)
     for event in events:
         if not event.startswith("T "):
             continue
@@ -96,8 +102,11 @@ def match(b,log,rows):
         passed = [k for k,v in starts.items() if k>uid and v<end]
         overtakers = [ids[k] for k in passed]
         size = row["prompt"]+row["limit"]
-        lost = [ids[k] for k in passed if headroom[k][0]>=size and
-                (headroom[k][1]<size or headroom[k][2])]
+        if elastic:
+            lost = [ids[k] for k in passed if displaced(uid,k)]
+        else:
+            lost = [ids[k] for k in passed if headroom[k][0]>=size and
+                    (headroom[k][1]<size or headroom[k][2])]
         if len(overtakers)!=row["skips"]:
             raise ValueError("bypass count disagrees with event order")
         if len(overtakers)>skip_limit or (protected and any(k in overtakers[1:] for k in lost)):
@@ -111,12 +120,19 @@ def match(b,log,rows):
 def read(folder,binary,*,turns=False,repeats=False):
     ref = None if turns or repeats else questions()
     seed = REPEAT_SEED if repeats else TURN_SEED if turns else HOLDOUT
-    jobs, records = [], []
-    common = None
+    trials = []
     for trial,variant in (REPEAT_ORDER if repeats else TURN_ORDER if turns else ORDER):
         expected = REPEATS[trial-1] if repeats else TURN_WORKLOAD if turns else WORKLOAD
         tag = f"{trial}-{variant}"
         policy,budget = (variant,640) if turns or repeats else ("adaptive",variant)
+        trials.append((trial,tag,policy,budget,expected))
+    return read_trials(folder,binary,trials,seed,reverse=not repeats,ref=ref)
+
+
+def read_trials(folder,binary,trials,seed,*,reverse=False,ref=None,capacity=False):
+    jobs, records = [], []
+    common = None
+    for trial,tag,policy,budget,expected in trials:
         b = json.loads((folder/(tag+".jsonl")).read_text(encoding="utf8"))
         cfg = b["config"]
         stamp = (cfg["tokenflow"],cfg["qwen.gguf"],(b["gpu"] or {}).get("name"),
@@ -134,14 +150,20 @@ def read(folder,binary,*,turns=False,repeats=False):
         log = raw.decode("ascii")
         audit = replay(path,binary)
         inputs = [(s["id"],s["lang"],s["limit"],audit[s["trace_id"]]["prompt"]) for s in b["samples"]]
-        if ref is None or (repeats and records[-1]["trial"]!=trial):
+        if ref is None or (not reverse and records[-1]["trial"]!=trial):
             if digest([r[:3] for r in inputs])!=expected:
                 raise ValueError("unexpected holdout")
             ref = inputs
-        if inputs!=(ref if trial==1 or repeats else ref[::-1]):
+        if inputs!=(ref if trial==1 or not reverse else ref[::-1]):
             raise ValueError("changed prompts, order or token counts")
         validate_arrivals([b],inputs,[(RATE,policy)],budget=budget)
-        jobs.extend(match(b,log,audit))
+        batch=match(b,log,audit)
+        if capacity:
+            _,extra,totals = audit_kv(log,audit,budget)
+            b["capacity"]=dict(totals,total_rounds=log.count("\nT "))
+            for row in batch:
+                row["above_sum"]=extra.get(row["trace_id"],0)
+        jobs.extend(batch)
         records.append(b)
     return jobs,records
 

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TokenFlow · 多轮请求回放</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f8f8;color:#132f3a;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1100px;margin:auto;padding:26px 25px 50px}header,.bar,.control,.legend,footer,.lead{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+header{font-weight:650;color:#14645e;padding-bottom:12px;border-bottom:1px solid #cadbd9}
+h1{font-size:clamp(24px,3.5vw,34px);margin:21px 0 5px;line-height:1.4}p,h2{margin:0}h2{font-size:18px}
+p,footer,.legend,small{color:#48616d}select,button{color:inherit;font:inherit;cursor:pointer}
+select,#reset{background:white;border:1px solid #b9cbce;border-radius:5px;padding:5px 10px}
+section{margin:20px 0;padding:22px;background:#fff;border:1px solid #d1dfdf;border-radius:10px}
+.control{margin:22px 0;gap:24px}.control label{flex:1;min-width:155px}input{display:block;width:100%;margin:10px 0 0;accent-color:#0b746a}
+output{color:#00655a;font-weight:700;float:right}.lead{align-items:baseline}
+.legend{justify-content:flex-start;font-size:13px;gap:14px;margin:4px 0 14px}.legend i:before{content:"";display:inline-block;width:11px;height:11px;margin-right:6px;border-radius:2px;background:var(--ink)}.legend i{font-style:normal}
+.grid{display:grid;grid-template-columns:repeat(48,1fr);gap:3px;margin:8px 0 17px}
+.grid button{padding:0;height:32px;border:0;border-radius:3px;position:relative}
+.good{background:#117664}.first{background:#d69333}.slow{background:#876ab5}.both{background:#ae4930}.failed{background:#506273}
+.hit:after{content:"";position:absolute;bottom:4px;width:5px;height:5px;background:white;left:50%;transform:translateX(-50%);border-radius:50%}
+.grid .chosen{outline:2px solid #132f3a;outline-offset:1px}.title{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+table{border-collapse:collapse;width:100%;font-size:14px;margin:10px 0}
+th,td{text-align:right;padding:9px 6px;border-bottom:1px solid #e2eaeb}th{font-weight:500;color:#496373}
+th:first-child,td:first-child{padding-left:0;text-align:left}td:last-child,th:last-child{padding-right:0}
+strong,.count{font-weight:650}.count{color:#07685d}.title em{font-style:normal;margin-left:auto}.scroll{overflow-x:auto}
+#inspect{padding:15px 19px;background:#f3f7f7;border-radius:8px}#highlight{display:block;color:#09685d;margin-top:7px}
+a{color:#116c68}
+@media(max-width:740px){
+main{padding:16px 10px}section{padding:14px 11px}.control{gap:16px}.grid{grid-template-columns:repeat(16,1fr);gap:5px}.grid button{height:26px}
+table,select,.title,.legend,small{font-size:13px}td,th{padding:7px 3px}.control label{min-width:180px}#inspect{padding:11px 8px}
+h2{font-size:16px}.bar,.legend,.lead{gap:9px}footer{font-size:13px}.title em{margin:0}.wide{display:none}}
+</style></head>
+<body><main>
+<header>TokenFlow　/　多轮请求回放<button id="reset">恢复初始值</button></header>
+<h1>多留几个空闲槽，追问就能更快出字吗？</h1>
+<p>24 个会话各发出两条请求，间隔按指数分布生成。三组都只允许 4 条请求同时执行。缓存组共用 4096 个空闲位置的上限，区别在于可用的序列编号数量。</p>
+<section>
+<div class="bar"><h2>每秒有多少条请求达标？</h2>
+<label>目标到达率　<select id="rate"><option value="6">6 条 / 秒</option><option value="2.5">2.5 条 / 秒</option></select></label>
+</div>
+<div class="control">
+<label>首字时间上限<output id="ot"></output><input id="ttft" type="range" min="50" max="6000" step="50" value="500"></label>
+<label>每 token 平均时间上限<output id="op"></output><input id="tpot" type="range" min="5" max="100" step="1" value="25"></label>
+</div>
+<table><thead><tr><th>同一负载</th><th class="wide">首字 P95</th><th class="wide">TPOT P95</th><th>追问命中</th><th>两项达标</th><th>达标条 / 秒</th></tr></thead><tbody id="summary"></tbody></table>
+<small>表格合并两轮。达标条数除以两轮从首发到最后一条结束的总时长。拒绝、未完成或只有一个输出 token 的请求不计为达标。P95 的单位为毫秒。</small>
+</section>
+<section>
+<div class="bar"><h2>同一次发送，三个处理结果</h2><label>轮次　<select id="trial"><option>1</option><option>2</option></select></label></div>
+<p id="info"></p>
+<div id="runs"></div>
+<div class="legend"><i style="--ink:#117664">达标</i><i style="--ink:#d69333">首字超时</i><i style="--ink:#876ab5">生成慢</i><i style="--ink:#ae4930">两项超时</i><i style="--ink:#506273">拒绝或无 TPOT</i><i>白点为命中</i></div>
+<div id="inspect" aria-live="polite"><b id="focus"></b><p id="description"></p>
+<table><thead><tr><th>方案</th><th>复用</th><th>排队</th><th>首字</th><th>TPOT</th></tr></thead><tbody id="details"></tbody></table>
+<small>复用单位为 token，时间单位为毫秒。每格代表一条请求，点击任何一格查看同一条请求。</small>
+<b id="highlight"></b></div>
+</section>
+<footer>OASST1 · Qwen2.5-3B-Instruct · RTX 4070 Laptop <a href="requests.csv">下载逐条记录</a></footer>
+</main>
+<script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id);
+const names={off:"关闭缓存",pool4:"4 个序列",pool8:"8 个序列"};
+const types=["good","first","slow","both","failed"];
+const labels=["达标","首字超时","生成慢","两项超时","拒绝或无 TPOT"];
+const fmt=n=>n==null?"—":n.toFixed(1);
+const p95=v=>{const arr=v.filter(z=>z!=null).sort((a,b)=>a-b);return fmt(arr[Math.ceil(arr.length*.95)-1])};
+const duration=rows=>(Math.max(...rows.map(r=>r.sent_ms+r.e2e_ms))-Math.min(...rows.map(r=>r.sent_ms)))/1000;
+let pick=1;
+function show(){
+ const rate=+$("rate").value,trial=+$("trial").value,t=+$("ttft").value,p=+$("tpot").value;
+ $("ot").textContent=t+" ms";$("op").textContent=p+" ms";
+ const code=r=>!r.completed||r.tpot_ms==null?4:Number(r.ttft_ms>t)+2*Number(r.tpot_ms>p);
+ const selected=data.filter(r=>r.rate===rate);
+ const arms=Object.keys(names).map(key=>{
+  const all=selected.filter(r=>r.arm===key);
+  const runs=[1,2].map(i=>all.filter(r=>r.trial===i).sort((a,b)=>a.index-b.index));
+  return {key,name:names[key],all,runs,rows:runs[trial-1]};
+ });
+ $("summary").innerHTML=arms.map(({key,name,all,runs})=>{
+  const met=all.filter(r=>!code(r)).length;
+  const hits=all.filter(r=>r.reused>0).length;
+  const seconds=duration(runs[0])+duration(runs[1]);
+  return '<tr><td>'+name+'</td><td class="wide">'+p95(all.map(r=>r.ttft_ms))+'</td><td class="wide">'+p95(all.map(r=>r.tpot_ms))+'</td><td>'+hits+' / 48</td><td>'+met+' / 96</td><td class="count">'+(met/seconds).toFixed(2)+'</td></tr>'
+ }).join("");
+ const sent=arms[0].rows;
+ $("info").textContent="本轮共 48 条请求，从第一条到最后一条发出间隔 "+((sent.at(-1).sent_ms-sent[0].sent_ms)/1000).toFixed(2)+" 秒（关闭缓存组）。";
+ $("runs").innerHTML=arms.map(({name,key,rows})=>{
+  const cells=rows.map((r,i)=>{
+   const tag=name+" 第 "+(i+1)+" 条 · "+labels[code(r)]+(r.reused?" · 命中":"");
+   return '<button data-i="'+i+'" data-key="'+key+'" class="'+types[code(r)]+(r.reused?" hit":"")+(i===pick?" chosen":"")+'" aria-label="'+tag+'" title="'+tag+'"></button>';
+  }).join("");
+  return '<div class="title"><strong>'+name+'</strong><em>追问命中 '+rows.filter(r=>r.reused).length+' / 24</em><span class="count">达标 '+rows.filter(r=>!code(r)).length+' / 48</span></div><div class="grid">'+cells+'</div>'
+ }).join("");
+ const focus=sent[pick];
+ $("focus").textContent="第 "+(pick+1)+" 条 · 会话 "+(focus.session+1)+" · "+(focus.turns===3?"首轮请求":"追问");
+ $("description").textContent="本组 "+focus.group+" 个会话先各发出一条 3 消息请求，再依次发出含 5 条消息的追问。";
+ $("details").innerHTML=arms.map(({name,rows})=>{
+  const r=rows[pick];return '<tr><td>'+name+'</td><td>'+r.reused+'</td><td>'+fmt(r.wait_ms)+'</td><td>'+fmt(r.ttft_ms)+'</td><td>'+fmt(r.tpot_ms)+'</td></tr>';
+ }).join("");
+ const pending=arms.filter(a=>a.rows[pick].overlap).map(a=>a.name);
+ $("highlight").textContent=focus.turns===3?"首次发送没有历史可复用。":pending.length?"追问发出时，以下组的上条响应尚未结束　"+pending.join("、"):"追问发出时，三组均已收完上条响应。";
+}
+$("runs").onclick=e=>{const b=e.target.closest("button");if(b){pick=+b.dataset.i;show();document.querySelector('[data-key="'+b.dataset.key+'"][data-i="'+pick+'"]').focus({preventScroll:true})}};
+$("ttft").oninput=$("tpot").oninput=$("trial").onchange=$("rate").onchange=show;
+$("reset").onclick=()=>{$("trial").value="1";$("rate").value="6";$("ttft").value=500;$("tpot").value=25;pick=1;show()};
+show();
+</script></body></html>

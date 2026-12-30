@@ -1,0 +1,158 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace flow {
+// An idle sequence can keep a prefix of a completed prompt. A hit takes
+// ownership of that same sequence. There is no copy and no active KV sharing.
+// The backend callback trim(slot, keep) must leave exactly [0,keep) on success
+// and clear the entire sequence on failure.
+class PrefixPool {
+public:
+    struct Input {
+        std::string_view key;
+        std::span<const std::int32_t> tokens;
+    };
+    struct Grant { int slot=0, reused=0; };
+    struct Stats {
+        int idle=0;
+        std::uint64_t lookups=0, hits=0, reused=0, evictions=0, fallbacks=0;
+    };
+    static constexpr int minimum=32;
+private:
+    struct Slot {
+        bool active=false;
+        std::uint64_t age=0;
+        std::string key;
+        std::vector<std::int32_t> prompt;
+    };
+    int width, limit, alignment;
+    std::array<Slot,8> slots;
+    Stats stats;
+    std::uint64_t clock=0;
+
+    int common(const Slot& s, const Input& in) const {
+        if (s.prompt.empty() || in.key.empty() || in.key!=s.key) return 0;
+        // The service does not keep logits. Re-evaluate at least the last input token.
+        const int end=std::min(int(s.prompt.size()),int(in.tokens.size())-1);
+        int n=0;
+        while (n<end && s.prompt[n]==in.tokens[n]) ++n;
+        // Recompute the partial chunk so a fixed-chunk, single-sequence
+        // decode sees the same prefill boundaries as a cold request.
+        n-=n%alignment;
+        return n>=minimum ? n : 0;
+    }
+    void forget(int i) {
+        auto& s=slots[i];
+        stats.idle-=int(s.prompt.size());
+        s=Slot{};
+    }
+    void evict(int allowed, auto& trim) {
+        while (stats.idle>allowed) {
+            int i=-1;
+            for (int k=0;k<width;++k)
+                if (!slots[k].prompt.empty() && (i<0 || slots[k].age<slots[i].age)) i=k;
+            if (i<0) throw std::logic_error("invalid idle KV accounting");
+            trim(i,0);
+            forget(i);
+            ++stats.evictions;
+        }
+    }
+public:
+    PrefixPool(int n, int tokens, int align=1) : width(n),limit(tokens),alignment(align) {
+        if (n<1 || n>8 || tokens<0 || align<1) throw std::invalid_argument("prefix pool configuration");
+    }
+    const Stats& metrics() const { return stats; }
+
+    // Assign a newly admitted batch together. Maximizing total shared length
+    // avoids an early short match taking the only slot useful to a later request.
+    std::array<Grant,8> acquire(std::span<const Input> in, int free, auto&& trim) {
+        if (free<0) throw std::logic_error("negative free KV");
+        std::array<Grant,8> out{};
+        std::array<int,8> ids{};
+        int n=0;
+        for (int i=0;i<width;++i) if (!slots[i].active) ids[n++]=i;
+        if (in.size()>std::size_t(n)) throw std::logic_error("no idle sequence");
+        if (in.empty()) return out;
+        const int count=int(in.size());
+        if (stats.idle) {
+            // Prefer unused slots, then older entries for equal scores.
+            std::stable_sort(ids.begin(),ids.begin()+n,[&](int a,int b){
+                return slots[a].age<slots[b].age;
+            });
+            int weight[8][8]{};
+            for (int r=0;r<count;++r) for (int c=0;c<n;++c)
+                weight[r][c]=common(slots[ids[c]],in[r]);
+            int best[256]{}, choice[256]{};
+            for (unsigned mask=(1u<<n)-1; ; --mask) {
+                const int r=std::popcount(mask);
+                if (r<count) {
+                    best[mask]=-1;
+                    for (int c=0;c<n;++c) if (!(mask & (1u<<c))) {
+                        const int value=weight[r][c]+best[mask|(1u<<c)];
+                        if (value>best[mask]) {
+                            best[mask]=value;
+                            choice[mask]=c;
+                        }
+                    }
+                }
+                if (!mask) break;
+            }
+            unsigned mask=0;
+            for (int r=0;r<count;++r) {
+                const int c=choice[mask];
+                out[r]={ids[c],weight[r][c]};
+                mask|=1u<<c;
+            }
+        } else {
+            for (int r=0;r<count;++r) out[r].slot=ids[r];
+        }
+        for (int r=0;r<count;++r) {
+            auto& [i,reused]=out[r];
+            if (limit && !in[r].key.empty()) ++stats.lookups;
+            if (!slots[i].prompt.empty()) {
+                if (!reused) ++stats.evictions;
+                if (!trim(i,reused)) {
+                    ++stats.fallbacks;
+                    reused=0;
+                }
+                forget(i);
+            }
+            slots[i].active=true;
+            if (reused) {
+                ++stats.hits;
+                stats.reused+=reused;
+            }
+        }
+        evict(std::min(limit,free),trim);
+        return out;
+    }
+
+    // Pass an empty input on timeout, cancellation or an unkeyed request.
+    void retire(int i, Input in, int free, auto&& trim) {
+        if (free<0 || i<0 || i>=width || !slots[i].active)
+            throw std::logic_error("invalid sequence retirement");
+        const int allowed=std::min(limit,free);
+        const int n=in.key.empty() ? 0 : std::min(allowed,int(in.tokens.size()));
+        const int keep=n>=minimum ? n : 0;
+        auto& slot=slots[i];
+        slot.active=false;
+        if (!trim(i,keep)) {
+            ++stats.fallbacks;
+        } else if (keep) {
+            slot.key=in.key;
+            slot.prompt.assign(in.tokens.begin(),in.tokens.begin()+keep);
+            slot.age=++clock;
+            stats.idle+=keep;
+        }
+        evict(allowed,trim);
+    }
+};
+}

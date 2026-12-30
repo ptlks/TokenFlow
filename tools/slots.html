@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · 并发与执行槽</title>
+<style>
+:root{--ink:#142c36;--dim:#4b6370;--line:#ccdadb;--green:#007360;--blue:#3454ac;--bg:#f7faf9;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}body{margin:0}main{max-width:1100px;margin:auto;padding:34px 24px 54px}
+header,.controls,.duo,.legend,.bar,.top,.label{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{padding-bottom:10px;border-bottom:1px solid var(--line);font-weight:650;color:var(--green)}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,3vw,36px);margin:24px 0 8px;line-height:1.4}p,small,footer{color:var(--dim)}h2{font-size:18px}
+.controls{margin:20px 0;flex-wrap:wrap}.label{gap:8px;font-size:14px;font-weight:600}
+button,select{font:inherit;padding:6px 14px;color:var(--ink);background:white;border:1px solid var(--line);border-radius:6px;cursor:pointer}
+button[aria-pressed=true]{color:white;background:var(--ink);border-color:var(--ink)}
+button:focus-visible,select:focus-visible{outline:3px solid #eca948;outline-offset:2px}
+section{border:1px solid var(--line);border-radius:11px;background:white;padding:21px;margin-bottom:16px}
+.duo{align-items:stretch;gap:16px}.duo section{flex:1;min-width:0}
+.summary{background:#e5f2ee;margin:0 0 18px;padding:15px 20px;font-weight:600;color:#084f46;border-left:4px solid var(--green)}
+.legend{justify-content:flex-start;flex-wrap:wrap;margin-top:8px;color:var(--dim);font-size:13px}
+i{display:inline-block;vertical-align:middle;width:11px;height:11px;margin:0 5px 2px 0;border-radius:2px}
+.bar{margin-top:18px;display:grid;grid-template-columns:45px 1fr 72px;gap:8px;font-size:14px}
+.bar b{text-align:right}.track{background:#eff3f3;height:21px;overflow:hidden;border-radius:3px;display:flex}
+.fill{height:100%;display:block}.note{margin-top:14px;font-size:14px}
+table{width:100%;text-align:right;border-collapse:collapse;white-space:nowrap;font-size:14px}
+th,td{padding:9px;border-bottom:1px solid #e4ebeb}th{color:var(--dim);font-weight:550}td:first-child,th:first-child{text-align:left}tr.on td{background:#edf7f3;color:#005b4e;font-weight:650}
+.scroll{overflow-x:auto;margin-top:10px}.top{flex-wrap:wrap}
+#stages{margin:15px 0;height:28px}footer{font-size:13px}
+@media(max-width:760px){main{padding:18px 12px}.duo{display:block}section{padding:15px}.bar{grid-template-columns:40px 1fr 66px;gap:5px}button,select{padding:5px 10px}header{font-size:13px}}
+</style></head>
+<body><main>
+<header><span>TokenFlow / 性能剖析</span><span>FCFS · Qwen 2.5 3B</span></header>
+<h1>一次发 24 条，模型同时跑几条？</h1>
+<p>客户端每批同时发 8 条或 24 条，等全部结束再发下一批。引擎最多支持 8 条序列，调度器决定同时放行几条。</p>
+<div class="controls">
+<div class="label" id="slots">执行槽 <button data-n="2">2</button><button data-n="4">4</button><button data-n="8">8</button></div>
+<label class="label">批次顺序<select id="trial"><option value="all">两轮合计</option><option value="1">第一轮 · 先 8 后 24</option><option value="2">第二轮 · 先 24 后 8</option></select></label>
+</div>
+<div class="summary" id="summary" aria-live="polite"></div>
+<div class="duo">
+<section><h2>每秒输出多少 token</h2><div id="rate"></div><p class="note">按客户端实收的文本 token 总数除以各批次耗时之和。预热和批间隔不计入。</p></section>
+<section><h2>首字 P95 花在哪里</h2><div id="tails"></div>
+<div class="legend"><span><i style="background:var(--blue)"></i>服务端准入前等待</span><span><i style="background:#d88825"></i>其余时间</span></div>
+<p class="note" id="tailtext"></p></section>
+</div>
+<section>
+<div class="top"><h2>推理线程一轮做了什么</h2><label class="label">每批<select id="width"><option value="24">24 条</option><option value="8">8 条</option></select></label></div>
+<div class="track" id="stages"></div><div class="legend" id="keys"></div><p class="note" id="details"></p>
+<p class="note">只统计发起模型计算的轮次，按耗时加权。模型调用含同步等待，采样阶段包括组织输出和释放序列。异步网络发送不在这里计时。</p>
+</section>
+<section><h2>对照明细</h2><div class="scroll" tabindex="0"><table><thead><tr><th>执行槽</th><th>每批</th><th>请求</th><th>平均活跃</th><th>token/s</th><th>首字 P50</th><th>首字 P95</th><th>平均 TPOT</th><th>KV 预留峰值</th></tr></thead><tbody id="table"></tbody></table></div>
+<p class="note">延迟单位为毫秒。平均活跃按推理轮次耗时加权。每格复用 120 道 OASST1 首问，输出上限 48，KV 预算 8192。第二轮调换执行槽和并发的测试顺序。</p>
+</section>
+<footer>RTX 4070 Laptop · llama.cpp b13689 · Q4_K_M。计时来自真实服务的主机时钟，无法据此判断显存带宽或某个 GPU 内核是否饱和。</footer>
+</main><script>
+const rows=/*DATA*/;
+const $=id=>document.getElementById(id);
+const num=(x,k=1)=>x.toFixed(k);
+const colors=["#687792","#9b5478","#d88825","#007360","#3a61ac"];
+const phase=["prepare","choose","pack","model","finish"];
+const titles=["接入与分词","选择请求","组批","模型调用与同步","采样与收尾"];
+const fill=(x,c)=>'<span class="fill" style="width:'+x+'%;background:'+c+'"></span>';
+function bar(row,body,value){return '<div class="bar"><span>'+row.clients+' 条</span><span class="track">'+body+'</span><b>'+value+'</b></div>'}
+let slots=4;
+function draw(){
+ const trial=$("trial").value;
+ const all=rows.filter(r=>String(r.trial)===trial);
+ const pair=all.filter(r=>r.slots===slots);
+ const [a,b]=pair;
+ const row=pair.find(r=>r.clients===+$("width").value);
+ document.querySelectorAll("[data-n]").forEach(el=>el.setAttribute("aria-pressed",String(+el.dataset.n===slots)));
+ $("summary").textContent=slots+" 个执行槽，每批从 8 条增到 24 条。吞吐从 "+num(a.tokens_s)+" 变为 "+num(b.tokens_s)+" token/s，首字 P95 从 "+num(a.ttft_p95/1000,2)+" 秒变为 "+num(b.ttft_p95/1000,2)+" 秒。";
+ const maxRate=Math.max(...all.map(x=>x.tokens_s)),maxTime=Math.max(...pair.map(x=>x.ttft_p95));
+ $("rate").innerHTML=pair.map(r=>bar(r,fill(100*r.tokens_s/maxRate,"#007360"),num(r.tokens_s))).join("");
+ $("tails").innerHTML=pair.map(r=>bar(r,fill(100*r.tail_wait/maxTime,"#3454ac")+fill(100*r.tail_other/maxTime,"#d88825"),num(r.ttft_p95/1000,2)+" s")).join("");
+ $("tailtext").textContent="取各组首字 P95 对应的那条请求。24 条组里，第 "+b.tail_trial+" 轮第 "+b.tail_index+" 条在准入前等了 "+num(b.tail_wait,0)+" 毫秒，从准入到客户端收到首字等其余耗时共 "+num(b.tail_other,0)+" 毫秒。";
+ $("stages").innerHTML=phase.map((k,i)=>fill(row[k+"_pct"],colors[i])).join("");
+ $("keys").innerHTML=phase.map((k,i)=>'<span><i style="background:'+colors[i]+'"></i>'+titles[i]+" "+num(row[k+"_pct"],3)+"%</span>").join("");
+ $("details").textContent="共 "+row.rounds+" 轮。调度器选择请求的 P95 为 "+num(row.schedule_us_p95,2)+" 微秒。满槽且只有解码的 "+row.full_decode_n+" 轮平均每轮 "+num(row.full_decode_ms,2)+" 毫秒。";
+ $("table").innerHTML=all.map(r=>'<tr class="'+(r.slots===slots?'on':'')+'">'+[r.slots,r.clients,r.n,num(r.active_avg,2),num(r.tokens_s),num(r.ttft_p50),num(r.ttft_p95),num(r.tpot_mean,2),r.peak_reserved].map(v=>'<td>'+v+'</td>').join("")+'</tr>').join("");
+}
+$("slots").onclick=e=>{if(e.target.dataset.n){slots=+e.target.dataset.n;draw()}};
+$("trial").onchange=$("width").onchange=draw;
+draw();
+</script></body></html>

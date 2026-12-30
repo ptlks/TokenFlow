@@ -3,6 +3,7 @@
 #include <array>
 #include <deque>
 #include <map>
+#include <stdexcept>
 #include <vector>
 
 namespace flow {
@@ -26,14 +27,21 @@ class Online {
         }
     };
     std::map<std::pair<int,int>,Samples> lengths;
-    std::array<double,5> decode{0,12,14,16,18};
-    std::array<double,5> mixed{0,25,32,40,48};
+    std::array<double,9> decode{0,12,14,16,18,20,22,24,26};
+    std::array<double,9> mixed{0,25,32,40,48,56,64,72,80};
+    int step_budget, chunk_tokens;
     static auto bucket(int prompt, int limit) {
         return std::pair{prompt <= 256 ? 0 : prompt <= 1024 ? 1 : 2, limit};
     }
 public:
+    explicit Online(int budget=0, int chunk=64) : step_budget(budget), chunk_tokens(chunk) {
+        if (chunk <= 0) throw std::invalid_argument("invalid prompt chunk");
+    }
     double cost(int prompt, int pos, double steps, int batch) const {
-        const int chunks = (std::max(0,prompt-pos)+63)/64;
+        // Conservative equal share estimate. Actual decode traffic and
+        // completed short prompts can leave a larger share for this request.
+        const int share = step_budget && batch>0 ? std::max(1,step_budget/batch) : chunk_tokens;
+        const int chunks = (std::max(0,prompt-pos)+share-1)/share;
         return chunks*mixed.at(batch) + std::max(0.0,steps-(chunks>0))*decode.at(batch);
     }
     void finish(int prompt, int limit, int produced) {

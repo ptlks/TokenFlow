@@ -57,14 +57,21 @@ def select(path, *, holdout_seed=None):
     return split(read_groups(path),holdout_seed=holdout_seed)
 
 
-def request(item, index, target, limit):
+def request(item, index, target, limit, *, measure_chunks=False,cache_key=None,verify_output=False):
     uid, lang, text = item
-    payload = json.dumps({"stream":True,"messages":[{"role":"user","content":text}],
-                          "max_tokens":limit},ensure_ascii=False).encode()
+    turns = [text] if isinstance(text,str) else text
+    messages = [{"role":"assistant" if i%2 else "user","content":s} for i,s in enumerate(turns)]
+    body={"stream":True,"messages":messages,"max_tokens":limit}
+    if cache_key is not None:
+        body["prompt_cache_key"]=cache_key
+    digest=hashlib.sha256() if verify_output else None
+    payload = json.dumps(body,ensure_ascii=False).encode()
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
     time.sleep(max(0,target-time.monotonic()))
     sent = time.monotonic()
     record = {"id":uid,"index":index,"lang":lang,"lag_ms":(sent-target)*1000}
+    if measure_chunks:
+        record["chunks_ms"]=[]
     first = None
     try:
         conn.request("POST","/v1/chat/completions",payload,{"Content-Type":"application/json"})
@@ -88,9 +95,15 @@ def request(item, index, target, limit):
             if "error" in chunk:
                 break
             choice = chunk["choices"][0]
-            if choice["delta"]["content"] and first is None:
-                first = time.monotonic()
-                record["ttft_ms"] = (first-sent)*1000
+            if choice["delta"]["content"]:
+                now=time.monotonic()
+                if first is None:
+                    first = now
+                    record["ttft_ms"] = (first-sent)*1000
+                if measure_chunks:
+                    record["chunks_ms"].append(round((now-sent)*1000,6))
+                if digest is not None:
+                    digest.update(choice["delta"]["content"].encode())
             if "tokenflow" in chunk:
                 record.update(chunk["tokenflow"])
                 record["finish"] = choice["finish_reason"]
@@ -99,6 +112,8 @@ def request(item, index, target, limit):
     finally:
         record["e2e_ms"] = (time.monotonic()-sent)*1000
         conn.close()
+    if digest is not None:
+        record["output_sha256"]=digest.hexdigest()
     return record
 
 

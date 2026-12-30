@@ -10,7 +10,10 @@ int main() {
     flow::Telemetry t;
     auto empty = t.snapshot();
     check(!empty.wait_p95 && !empty.first_token_p95 && !empty.tpot_p95 && !empty.count);
-    t.update(4,4096,200);
+    t.update(4,4096,200,{256,12,4,300,3,0});
+    auto live=t.snapshot().load;
+    check(live.reserved+live.prefixes.idle==4352 && live.prefixes.lookups==12 &&
+          live.prefixes.hits==4 && live.prefixes.reused==300 && live.prefixes.evictions==3);
     t.update(2,2048,500);
     t.update(0,0,0);
     t.finish({10, 50, 11, {}, 8});

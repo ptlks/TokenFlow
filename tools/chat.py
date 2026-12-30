@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -63,8 +64,10 @@ class TooLong(RuntimeError):
     pass
 
 
-def ask(port, messages, limit):
+def ask(port, messages, limit, cache_key=None):
     payload = {"messages": messages, "stream": True, "max_tokens": limit}
+    if cache_key:
+        payload["prompt_cache_key"]=cache_key
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=130)
     try:
         start = time.monotonic()
@@ -94,7 +97,9 @@ def ask(port, messages, limit):
                 if stats is None or reason not in ("stop", "length"):
                     break
                 ttft = f"{(first-start)*1000:.0f} ms" if first else "无输出"
+                reused=stats.get("reused_prompt_tokens",0)
                 print(f"\n[首字 {ttft} | 排队 {stats['wait_ms']:.0f} ms | 输出 {stats['tokens']} Token"
+                      + (f" | 复用输入 {reused} Token" if reused else "")
                       + (" | 已达输出上限" if reason == "length" else "") + "]")
                 return "".join(parts)
             chunk = json.loads(data)
@@ -123,14 +128,14 @@ def messages_for(history, prompt, multi_turn):
     return [{"role":"user","content":f"以下是之前的对话：\n{context}\n请回答最新问题：{prompt}"}]
 
 
-def chat_turn(port, history, prompt, limit, multi_turn):
+def chat_turn(port, history, prompt, limit, multi_turn,cache_key=None):
     kept = history[-62:]
     while True:
         messages = messages_for(kept, prompt, multi_turn)
         try:
             if sum(len(m["content"].encode()) for m in messages) > 12000:
                 raise TooLong("单次输入超过 12000 字节，请缩短问题。")
-            reply = ask(port, messages, limit)
+            reply = ask(port, messages, limit,cache_key) if cache_key else ask(port, messages, limit)
             break
         except TooLong:
             if not kept:
@@ -153,6 +158,7 @@ def main():
     history = []
     with local_server(args.port) as info:
         multi_turn = info.get("multi_turn", False)
+        cache_key=uuid.uuid4().hex if info.get("prefix_limit") else None
         if not multi_turn:
             print("检测到旧版服务，历史会话将作为文本随问题发送。")
         print("Qwen2.5-3B  |  /clear 清空上下文  |  /exit 退出  |  回答时 Ctrl+C 停止生成")
@@ -162,12 +168,14 @@ def main():
                 break
             if prompt == "/clear":
                 history.clear()
+                if cache_key:
+                    cache_key=uuid.uuid4().hex
                 print("已清空本次会话。")
                 continue
             if prompt:
                 print("Qwen > ", end="", flush=True)
                 try:
-                    chat_turn(args.port, history, prompt, args.limit, multi_turn)
+                    chat_turn(args.port, history, prompt, args.limit, multi_turn,cache_key)
                 except KeyboardInterrupt:
                     print("\n已停止生成，本轮未保存。")
                 except (RuntimeError, OSError, ValueError, http.client.HTTPException) as e:

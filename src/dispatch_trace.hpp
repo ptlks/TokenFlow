@@ -1,6 +1,7 @@
 #pragma once
 #include "admission.hpp"
 #include "online.hpp"
+#include "kv_peak.hpp"
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -20,9 +21,12 @@ public:
     explicit DispatchTrace(double start, const Config& cfg, const Admission& gate) : origin(start) {
         if (gate.mode!=Gate::shadow || cfg.policy!=Policy::adaptive || !cfg.use_length_history)
             throw std::invalid_argument("request tracing requires adaptive with shadow admission");
-        std::cout << std::setprecision(17) << "TF2 " << cfg.capacity << ' ' << cfg.slots << ' '
+        std::cout << std::setprecision(17) << (cfg.peak_reservation ? "TF3 " : "TF2 ")
+                  << cfg.capacity << ' ' << cfg.slots << ' '
                   << cfg.skip_limit << ' ' << cfg.wait_limit << ' ' << gate.limit_ms
-                  << ' ' << int(cfg.protect_ready) << '\n';
+                  << ' ' << int(cfg.protect_ready);
+        if (cfg.peak_reservation) std::cout << ' ' << prompt_chunk;
+        std::cout << '\n';
     }
 
     template<class States>

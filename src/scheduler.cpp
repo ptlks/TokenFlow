@@ -1,4 +1,5 @@
 #include "scheduler.hpp"
+#include "kv_peak.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -7,9 +8,12 @@ namespace flow {
 Scheduler::Scheduler(Config cfg) : config(cfg) {
     if (cfg.capacity <= 0 || cfg.slots <= 0 || cfg.skip_limit < 0 || !(cfg.wait_limit >= 0))
         throw std::invalid_argument("invalid configuration");
+    if (cfg.peak_reservation && (cfg.policy!=Policy::adaptive || cfg.slots>4 || cfg.capacity>8192))
+        throw std::invalid_argument("peak reservations require adaptive, <=4 slots and <=8192 positions");
 }
 
 int Scheduler::used() const {
+    if (config.peak_reservation) return kv_peak(running);
     int total = 0;
     for (const auto& req : running) total += req.reserve();
     return total;
@@ -17,12 +21,25 @@ int Scheduler::used() const {
 
 void Scheduler::submit(Request req) {
     auto same = [&](const Request& item) { return item.id == req.id; };
-    if (!req.id || req.prompt < 1 || req.limit < 1 || req.prompt > config.capacity - req.limit ||
+    if (!req.id || req.progress || req.prompt < 1 || req.limit < 1 || req.prompt > config.capacity - req.limit ||
         !(req.estimate > 0 && req.early >= 0 && req.late >= req.early) ||
         !std::isfinite(req.arrival + req.estimate + req.late) ||
         std::ranges::any_of(queue, same) || std::ranges::any_of(running, same))
         throw std::invalid_argument("invalid or duplicate request");
     queue.push_back(req);
+}
+
+void Scheduler::advance_round() {
+    if (!config.peak_reservation) return;
+    for (auto& r : running) {
+        if (r.progress >= last_round(r)) throw std::logic_error("past final model round");
+        ++r.progress;
+    }
+}
+
+bool Scheduler::fits(const Request& candidate, int free) const {
+    if (candidate.reserve() <= free) return true;
+    return config.peak_reservation && kv_peak(running,&candidate) <= config.capacity;
 }
 
 void Scheduler::close_record() {
@@ -84,7 +101,7 @@ bool Scheduler::safe(const Request& candidate) const {
 
 std::size_t Scheduler::adaptive_choice(double now, int free) const {
     const auto& first = queue.front();
-    const bool stuck = first.reserve() > free;
+    const bool stuck = !fits(first,free);
     const int available = config.slots - int(running.size());
     const double load = std::max(0, int(queue.size()) - available) / double(queue.size());
     std::size_t choice = stuck ? queue.size() : 0;
@@ -92,6 +109,9 @@ std::size_t Scheduler::adaptive_choice(double now, int free) const {
     double best = stuck ? -INFINITY : 0;
     double debt = 0;
     int preserve = 0;
+    // At most skip_limit *additional passes* can occur per request, but
+    // several protected requests can coexist. Their peaks need not coincide.
+    std::vector<const Request*> protected_jobs;
     // A candidate crosses every earlier request. The most delayed of them
     // sets the required gain, and any protected request stops the scan.
     for (std::size_t i=1; i<queue.size(); ++i) {
@@ -101,13 +121,19 @@ std::size_t Scheduler::adaptive_choice(double now, int free) const {
         // After a pass, don't take a runnable predecessor's last opportunity.
         // The largest reservation suffices to keep each individually feasible.
         // We don't reserve their sum or withhold KV while none of them fit.
-        if (config.protect_ready && prior.skips>0 && prior.reserve()<=free) {
+        if (config.protect_ready && prior.skips>0 && fits(prior,free)) {
             if (available==1) break;
-            preserve = std::max(preserve,prior.reserve());
+            if (config.peak_reservation) protected_jobs.push_back(&prior);
+            else preserve = std::max(preserve,prior.reserve());
         }
         debt = std::max({debt, waited/config.wait_limit, double(prior.skips)/config.skip_limit});
         const auto& candidate = queue[i];
-        if (candidate.reserve() > free-preserve) continue;
+        if (!fits(candidate,free-preserve)) continue;
+        // Keep each previously runnable request feasible individually, just
+        // as the scalar max reservation does for the fixed-budget policy.
+        if (std::ranges::any_of(protected_jobs,[&](const Request* job) {
+            return kv_peak(running,&candidate,job) > config.capacity;
+        })) continue;
         double gain = 1 - candidate.estimate/first.estimate;
         // When the head cannot fit, prefer the earliest feasible request at
         // low load. Otherwise require a positive net gain over FCFS.
@@ -152,13 +178,18 @@ std::size_t Scheduler::choose(double now, int free) const {
 void Scheduler::step(double now) {
     if (head) {
         int reference = 0;
+        KvPeak before_backfills;
         for (const auto& req : running)
-            if (std::ranges::find(original, req.id) != original.end()) reference += req.reserve();
-        int threshold = config.capacity - queue.front().reserve();
-        if (used() > threshold || int(running.size()) >= config.slots) {
+            if (std::ranges::find(original, req.id) != original.end()) {
+                if (config.peak_reservation) before_backfills.add(req);
+                else reference += req.reserve();
+            }
+        if (int(running.size()) >= config.slots || !fits(queue.front(),config.capacity-used())) {
             ++rounds;
             ++stats.observed_rounds;
-            if (reference <= threshold) {
+            if (config.peak_reservation) before_backfills.add(queue.front());
+            if (config.peak_reservation ? before_backfills.positions() <= config.capacity :
+                    reference <= config.capacity - queue.front().reserve()) {
                 ++blocked;
                 ++stats.blocked_rounds;
             }
@@ -166,8 +197,8 @@ void Scheduler::step(double now) {
     }
     while (!queue.empty() && int(running.size()) < config.slots) {
         int free = config.capacity - used();
-        bool stuck = queue.front().reserve() > free;
-        if (stuck && std::ranges::any_of(queue, [free](const auto& req){ return req.reserve() <= free; })) {
+        bool stuck = !fits(queue.front(),free);
+        if (stuck && std::ranges::any_of(queue, [&](const auto& req){ return fits(req,free); })) {
             ++stats.opportunities;
             if (protect_next) {
                 protected_head = queue.front().id;

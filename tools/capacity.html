@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · KV 预算对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f8f7;color:#15303c;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1040px;margin:auto;padding:28px 22px 56px}
+header,.row,nav,label,.legend{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{color:#08745e;font-weight:650;border-bottom:1px solid #cadbd8;padding-bottom:12px}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3.7vw,34px);margin:24px 0 8px;line-height:1.35}
+p,small{color:#4d6370}h2{font-size:18px}nav,section{margin:18px 0}
+section{background:white;padding:20px;border-radius:10px;border:1px solid #d6e0e1}
+button,select{font:inherit;padding:5px 12px;background:white;color:inherit;border-radius:6px;border:1px solid #bfced3;cursor:pointer}
+button[aria-pressed=true]{background:#133d48;color:white;border-color:#133d48}
+button:focus-visible,select:focus-visible{outline:3px solid #e99936;outline-offset:2px}
+#insight{padding:14px 18px;border-left:4px solid #00735f;background:#e0f2ed;color:#074e41;font-weight:600}
+.line{display:grid;grid-template-columns:100px 1fr 70px;align-items:center;gap:9px;margin:10px 0}
+.track{height:22px;background:#eef3f5;display:flex;border-radius:4px;overflow:hidden}
+.track span,.legend i{display:block}.legend{justify-content:flex-start;margin:8px 0 20px;color:#4d6370;font-size:14px}
+.legend i{width:12px;height:12px;border-radius:2px}
+.ok{background:#007460}.late{background:#e79a47}.line b{text-align:right}
+#switch{display:flex;gap:5px;flex-wrap:wrap}
+.scroll{overflow-x:auto}table{font-size:14px;white-space:nowrap;text-align:right;border-collapse:collapse;width:100%;margin:8px 0 16px}
+td,th{padding:10px 7px;border-bottom:1px solid #dae4e4}th{color:#526b77;font-weight:500}td:first-child,th:first-child{text-align:left}
+p+p{margin-top:12px}#matched{margin-top:18px}
+@media(max-width:640px){main{padding:16px 12px}section{padding:15px}button{padding:5px 9px}header,.line{font-size:13px}.line{grid-template-columns:62px 1fr 54px;gap:6px}.legend{font-size:13px;gap:6px}}
+</style></head>
+<body><main>
+<header><span>TokenFlow / KV 缓存</span><span>Qwen 2.5 3B · RTX 4070 Laptop</span></header>
+<h1 id="title"></h1><p id="intro"></p>
+<nav><div id="switch"></div><label>问题组<select id="trial"><option value="all">全部</option></select></label></nav>
+<div id="insight" aria-live="polite"></div>
+<section><h2>这些请求最后怎么样了</h2>
+<div class="legend"><i class="ok"></i>两秒内首字且完成 <i class="late"></i>首字晚到但完成 <i style="background:#e2eaed"></i>排队超时</div>
+<div id="bars"></div><p id="matched"></p></section>
+<section><h2>整组表现</h2>
+<div class="scroll" tabindex="0"><table><thead><tr><th>方案</th><th>按时 / 发送</th><th>完成</th><th>完成 / 秒</th><th>可见 token</th><th>首字 P95</th><th>完成均值</th><th>TPOT P95</th></tr></thead><tbody id="perf"></tbody></table></div>
+<p>上面的输出上限筛选只改变第一张图。延迟单位为毫秒，只统计完成请求。输出达到上限也算完成，不评价回答质量。</p></section>
+<section><h2>逐轮核对 KV 占用</h2>
+<div class="scroll" tabindex="0"><table><thead><tr><th>方案</th><th>平均活跃</th><th>写入峰值</th><th>预留峰值</th><th>各自上限之和峰值</th><th>超出简单求和预算的放行</th></tr></thead><tbody id="kv"></tbody></table></div>
+<p id="verify"></p></section>
+<p>每秒 6 条，4 个执行槽，排队限时两秒。每组 72 道互不重复的 OASST1 英文首问，每档输出上限各 24 道。对照使用相同题序。表中的位置数是逻辑预算，推理引擎始终分配 8192 个位置。</p>
+</main>
+<script>
+const {peak,summary,pairs}=/*DATA*/;
+const $=id=>document.getElementById(id);
+const name=x=>peak?(x==="adaptive-turn"?"逐条相加":"同时峰值"):String(x);
+const num=(n,d=0)=>Number(n).toFixed(d);
+$("title").textContent=peak?"预算不变，换个办法算预留量":"KV 位置多了，谁先受益？";
+$("intro").textContent=peak?"同样的 640 个位置。逐条相加按每条请求的输出上限留位置。同时峰值考虑每条请求最迟在哪一轮结束，避免为不会同时存在的位置重复预留。":"固定调度策略，只改变可预留的 KV 位置数。选择不同的输出上限，看看同一批问题的完成情况。";
+for(let i=1;i<=(peak?4:3);i++)$("trial").add(new Option("第 "+i+" 组",i));
+let cap="all";
+for(const k of ["all",32,96,256]){
+ const b=document.createElement("button"); b.textContent=k==="all"?"全部上限":"上限 "+k;
+ b.dataset.cap=k; b.onclick=()=>{cap=String(k);draw()}; $("switch").append(b)
+}
+function grid(rows){return rows.map(cells=>"<tr>"+cells.map(x=>"<td>"+x+"</td>").join("")+"</tr>").join("")}
+function draw(){
+ const t=$("trial").value;
+ for(const b of document.querySelectorAll("[data-cap]"))b.setAttribute("aria-pressed",String(b.dataset.cap===cap));
+ const group=summary.filter(x=>String(x.trial)===t);
+ const matched=pairs.filter(x=>String(x.trial)===t&&String(x.cap)===cap);
+ const k=cap==="all"?"":"_"+cap;
+ const n=matched[0].n;
+ const a=group[0],z=group[group.length-1];
+ $("insight").textContent="每种方案各发 "+n+" 条，"+name(a.variant)+" 组按时 "+a["on_time"+k]+" 条，"+name(z.variant)+" 组按时 "+z["on_time"+k]+" 条。";
+ $("bars").innerHTML=group.map(x=>{
+  const ok=x["on_time"+k],late=x["completed"+k]-ok;
+  return '<div class="line"><span>'+name(x.variant)+'</span><div class="track"><span class="ok" style="width:'+100*ok/n+'%"></span><span class="late" style="width:'+100*late/n+'%"></span></div><b>'+ok+'/'+n+'</b></div>';
+ }).join("");
+ $("matched").textContent=matched.map(m=>name(m.variant)+" 对比 "+name(a.variant)+"，有 "+m.gained+" 条新赶上，另有 "+m.lost+" 条没再赶上。").join(" ");
+ $("perf").innerHTML=grid(group.map(x=>[name(x.variant),x.on_time+"/"+x.sent,x.completed,num(x.completed_per_s,2),x.visible_tokens,num(x.ttft_p95_ms),num(x.mean_e2e_ms),num(x.tpot_p95_ms,2)]));
+ $("kv").innerHTML=grid(group.map(x=>[name(x.variant),num(x.mean_slots,2),x.max_positions,x.max_reserved,x.max_full,x.extra_starts]));
+ $("verify").textContent="核对了 "+group.reduce((a,x)=>a+x.rounds,0)+" 轮非预热推理。每轮都检查已写入位置不超过预留量，预留量不超过预算。各列峰值可能出现在不同轮次。";
+}
+$("trial").onchange=draw;draw();
+</script></body></html>

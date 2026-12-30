@@ -1,0 +1,9 @@
+stage,n,hits,prompt_tokens,reused_tokens,evaluated_tokens,same_output,off_median_ms,on_median_ms,saved_median_ms,faster,mode
+initial,24,0,9506,0,9506,24,111.411,106.703,0.086,13,on
+initial,24,0,9506,0,9506,24,111.411,106.02,0.368,12,aligned
+followup,24,24,16169,9506,6663,19,172.443,83.892,98.307,24,on
+followup,24,24,16169,8832,7337,24,172.443,94.508,89.18,23,aligned
+repeat,24,24,16169,16145,24,17,171.746,11.335,160.706,24,on
+repeat,24,24,16169,15616,553,24,171.746,17.385,153.537,24,aligned
+other,24,0,16169,0,16169,24,171.895,177.187,-2.462,7,on
+other,24,0,16169,0,16169,24,171.895,174.065,-2.578,6,aligned

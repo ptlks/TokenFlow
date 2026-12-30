@@ -50,7 +50,7 @@ def one_batch(pool, items, caps, rate=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--policy", choices=(*POLICIES,"adaptive-one","adaptive-turn"), default="adaptive")
+    parser.add_argument("--policy", choices=(*POLICIES,"adaptive-one","adaptive-turn","adaptive-peak"), default="adaptive")
     parser.add_argument("--oasst", action="store_true", help="use the local OASST1 snapshot")
     parser.add_argument("--once", action="store_true", help="one burst without waiting for input")
     parser.add_argument("--budget", type=int, default=8192, help="logical KV positions for demo requests (640..8192)")
