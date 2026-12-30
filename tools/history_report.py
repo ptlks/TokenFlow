@@ -14,7 +14,7 @@ from mixed_report import MODEL_SHA,write_csv
 from slot_report import require
 
 
-def audit(b,source=None,*,prefix_limit=None):
+def audit(b,source=None,*,prefix_limit=None,serial=False):
     trial,arm,rate=b["trial"],b["arm"],b["rate"]
     rows=b["samples"]
     counts=b["counters"]
@@ -24,8 +24,10 @@ def audit(b,source=None,*,prefix_limit=None):
     starts={}
     result=[]
     for i,(s,(client,turns,n,at)) in enumerate(zip(rows,ref,strict=True)):
+        deferred=max(0.,starts[client][1]-at*1000) if serial and turns==5 else 0.
         require((s["index"],s["session"],s["turns"],s["group"])==(i,client,turns,n) and
-                abs(s["at_ms"]-at*1000)<1e-6 and 0<=s["lag_ms"]<1000 and
+                abs(s["at_ms"]-at*1000)<1e-6 and deferred-1e-6<=s["lag_ms"]<deferred+1000 and
+                s["lag_ms"]>=0 and
                 math.isfinite(s["e2e_ms"]) and s["e2e_ms"]>0,"wrong schedule or clock")
         sent=s["at_ms"]+s["lag_ms"]
         ok=s.get("ok",False)

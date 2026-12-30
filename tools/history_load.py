@@ -50,17 +50,28 @@ def name(trial,arm,rate):
     return f"{trial}-{arm}-{rate:g}.jsonl"
 
 
-def measure(pool,trial,rate,blocks):
+def _send_after(previous,*args,**kwargs):
+    # Keep the original target: lag_ms must include any intentional deferral.
+    if not previous.result().get("ok"):
+        raise RuntimeError("previous turn failed")
+    return request(*args,**kwargs)
+
+
+def measure(pool,trial,rate,blocks,*,serial=False):
     before=idle()
     if before["idle_prefix_tokens"]:
         raise RuntimeError("prefixes left from warm-up")
     start=time.monotonic()+.25
     jobs=[]
+    first={}
     timings=list(schedule(trial,rate))
     for i,(session,turns,n,offset) in enumerate(timings):
         (uid,lang,text),_,_=blocks[session]
-        jobs.append(pool.submit(request,(uid,lang,text[:turns]),i,start+offset,LIMIT,
+        submit=(_send_after,first[session]) if serial and turns==5 else (request,)
+        jobs.append(pool.submit(*submit,(uid,lang,text[:turns]),i,start+offset,LIMIT,
                                 cache_key=f"client-{session}",verify_output=True))
+        if turns==3:
+            first[session]=jobs[-1]
     rows=[]
     for job,(session,turns,n,offset) in zip(jobs,timings,strict=True):
         r=job.result()

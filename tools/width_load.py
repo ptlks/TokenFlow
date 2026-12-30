@@ -14,15 +14,18 @@ COUNTS=(4,6,8)
 PLAN=[(trial,n) for trial,order in ((1,COUNTS),(2,COUNTS[::-1])) for n in order]
 CONFIG=dict(HISTORY_CONFIG,workload="history-width-v1",request_timing=True,
             slots="variable",rate=6.0,cache=4096)
+FOLLOWUP_CONFIG=dict(CONFIG,workload="history-followup-v1",slots=8)
+FOLLOWUP_PLAN=[(trial,arm,8) for trial,order in ((1,("open","serial")),(2,("serial","open")))
+               for arm in order]
 
 
-def run(folder):
+def run(folder,*,followups=False):
+    plan=FOLLOWUP_PLAN if followups else [(trial,f"slots{n}",n) for trial,n in PLAN]
     folder.mkdir(parents=True,exist_ok=False)
     config=fingerprint()
-    config.update(CONFIG)
+    config.update(FOLLOWUP_CONFIG if followups else CONFIG)
     blocks=histories()
-    for trial,n in PLAN:
-        arm=f"slots{n}"
+    for trial,arm,n in plan:
         with instance("fcfs",slots=n,engine_slots=8,prefix_tokens=4096,prefix_slots=8,
                       request_timing=True),ThreadPoolExecutor(WIDTH) as pool:
             m=metrics()
@@ -36,7 +39,7 @@ def run(folder):
                     raise RuntimeError("warm-up failed")
             gpu=device()
             print(trial,arm,gpu,flush=True)
-            b=measure(pool,trial,6.0,blocks)
+            b=measure(pool,trial,6.0,blocks,serial=arm=="serial")
             if any(not s.get("ok") or "timing_v1" not in s for s in b["samples"]):
                 raise RuntimeError("width experiment requires completed timed requests")
             print("done",b["counters"],flush=True)
@@ -48,4 +51,7 @@ def run(folder):
 if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("output",type=Path)
-    run(cli.parse_args().output)
+    cli.add_argument("--followups",action="store_true",
+                     help="hold width at eight and vary whether each follow-up waits for its previous reply")
+    args=cli.parse_args()
+    run(args.output,followups=args.followups)

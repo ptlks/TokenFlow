@@ -50,9 +50,9 @@ def phases(sample):
                 client_extra_ms=sample["ttft_ms"]-t["first_text_server_ms"])
 
 
-def timed_batch(b,source,identity,slots,*,prefix_limit=None):
+def timed_batch(b,source,identity,slots,*,prefix_limit=None,serial=False):
     """Both replays use 64-token chunks and the same sessions in every trial."""
-    batch=audit(b,source,prefix_limit=prefix_limit)
+    batch=audit(b,source,prefix_limit=prefix_limit,serial=serial)
     for r,s in zip(batch,b["samples"],strict=True):
         require(r["completed"]==1,"request failure in diagnostics")
         sig=(s["id"],s["lang"],s["prompt"])

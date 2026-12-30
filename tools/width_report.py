@@ -11,7 +11,7 @@ from history_load import TARGET_TPOT,TARGET_TTFT,histories,name
 from mixed_report import MODEL_SHA,write_csv
 from slot_report import require
 from timing_report import slowest,timed_batch
-from width_load import CONFIG,COUNTS,PLAN
+from width_load import CONFIG,COUNTS,PLAN,FOLLOWUP_CONFIG,FOLLOWUP_PLAN
 
 
 def followup_window(first,follow):
@@ -34,22 +34,24 @@ def followup_window(first,follow):
                 admit_order=order)
 
 
-def read(folder,*,verify_data=False):
+def read(folder,*,verify_data=False,followups=False):
+    plan=FOLLOWUP_PLAN if followups else [(trial,f"slots{n}",n) for trial,n in PLAN]
+    expected=FOLLOWUP_CONFIG if followups else CONFIG
     source=histories() if verify_data else None
     rows,conditions=[],[]
     reference={}
     stamp=None
-    for trial,n in PLAN:
-        b=json.loads((folder/name(trial,f"slots{n}",6.0)).read_text(encoding="utf8"))
+    for trial,arm,n in plan:
+        b=json.loads((folder/name(trial,arm,6.0)).read_text(encoding="utf8"))
         c,gpu=b["config"],b["gpu"]
         key=(c,gpu["name"],gpu["driver_version"])
         if stamp is None:stamp=key
-        require(stamp==key and all(c[k]==v for k,v in CONFIG.items()) and
+        require(stamp==key and all(c[k]==v for k,v in expected.items()) and
                 c["qwen.gguf"]==MODEL_SHA and c["data_sha256"]==DIGEST and c["budget"]==8192 and
                 c["backend"]=="b13689" and len(c["tokenflow"])==64 and
-                (b["trial"],b["arm"],b["rate"],b["slots"])==(trial,f"slots{n}",6.0,n),
+                (b["trial"],b["arm"],b["rate"],b["slots"])==(trial,arm,6.0,n),
                 "width setup changed")
-        batch=timed_batch(b,source,reference,n,prefix_limit=CONFIG["cache"])
+        batch=timed_batch(b,source,reference,n,prefix_limit=expected["cache"],serial=arm=="serial")
         require(all(r["output"]>=2 for r in batch),"TPOT requires at least two visible tokens")
         firsts={}
         for r,s in zip(batch,b["samples"],strict=True):
@@ -65,6 +67,8 @@ def read(folder,*,verify_data=False):
         conditions.append(dict(trial=trial,slots=n,**gpu,steps=steps,mean_active=participants/steps,
                 idle=b["final_idle"],evictions=b["counters"]["prefix_evictions"],
                 peak_reserved=b["peak_reserved"],max_lag_ms=max(r["lag_ms"] for r in batch)))
+        if followups:
+            conditions[-1]["arm"]=arm
     return rows,conditions
 
 

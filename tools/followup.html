@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · 追问要不要等</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f8f7;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:#15323c;font-variant-numeric:tabular-nums}
+main{max-width:1020px;margin:auto;padding:24px 24px 44px}
+header,nav,.line,footer,.legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{font-weight:650;font-size:14px;color:#09675b;border-bottom:1px solid #c7dad6;padding-bottom:12px}
+h1{font-size:clamp(24px,3.6vw,34px);line-height:1.4;margin:23px 0 9px}
+h2{font-size:18px;margin:0}p{margin:0}p,small,footer,th{color:#49636e}
+nav,.legend{justify-content:flex-start;margin:16px 0;gap:20px}
+select,button{border:1px solid #b7cdca;color:inherit;background:white;border-radius:6px;cursor:pointer;font:inherit;padding:5px 9px}
+label{font-weight:600}select{margin-left:6px}section{background:white;border:1px solid #d5e2df;border-radius:11px;margin:16px 0;padding:20px}
+.legend,small,footer{font-size:13px}
+.legend span:before{background:var(--c);content:"";width:11px;height:11px;display:inline-block;margin-right:5px;border-radius:2px}
+.track{display:flex;background:#eef3f2;border-radius:4px;overflow:hidden;height:28px;margin:5px 0 15px}
+.track i{background:#e2ad51}.track b{background:#08796a}
+.line strong{color:#087165}.line span{font-size:14px}
+#note{background:#eef6f4;padding:10px 14px;border-radius:6px;margin:10px 0;color:#1b504e}
+table{width:100%;border-collapse:collapse;margin:10px 0;font-size:14px}
+th,td{border-bottom:1px solid #e3eceb;padding:7px 4px;text-align:right}th{font-weight:500}td:first-child,th:first-child{text-align:left;padding-left:0}
+a{color:#09695e}#pairs button{font-size:13px;padding:3px 8px}.focus{background:#e9f6f2}
+#pairs td:last-child{font-weight:650}.gain{color:#087165}.loss{color:#9c433c}
+@media(max-width:600px){main{padding:14px 9px}section{padding:14px 11px}nav,.legend{gap:10px}label,select,button{font-size:13px}td,th{font-size:12px;padding:7px 3px}#pairs button{padding:3px;font-size:12px}#pick{margin-left:0}.line span{font-size:13px}}
+</style>
+</head>
+<body><main>
+<header>TokenFlow　/　同一会话的追问<button id="reset">恢复初始值</button></header>
+<h1>等上一条回答收完，追问会更快吗？</h1>
+<p>两组使用同一份计划。按时发送组在计划时刻发起请求。等待组只推迟还没收到上条完整回答的追问，其他会话照常发送。把发送前的时间算进去，才能比较从同一个起点等了多久。</p>
+<nav>
+<label>轮次<select id="trial"><option value="all">两轮合计</option><option value="1">第 1 轮</option><option value="2">第 2 轮</option></select></label>
+<label>范围<select id="scope"><option value="5">追问</option><option value="3">首轮请求</option><option value="all">全部请求</option></select></label>
+</nav>
+<section>
+<h2>从两个起点看首字延迟</h2>
+<table><thead><tr><th>统计项</th><th>按时发送</th><th>等上条收完</th></tr></thead><tbody id="summary"></tbody></table>
+<p id="note" aria-live="polite"></p>
+<small>时间均为 ms。先对每条请求加上实际发送偏差，再从这些完整耗时中取 P95。达标要求从计划时刻到首字不超过 500 ms，且服务端平均输出间隔不超过 25 ms。</small>
+</section>
+<section>
+<div class="line"><h2>对照同一条请求</h2><select id="pick" aria-label="选择请求"></select></div>
+<div class="legend"><span style="--c:#e2ad51">计划到实际发送</span><span style="--c:#08796a">发送到首字</span></div>
+<div id="bars"></div>
+<p id="info"></p>
+<small>两条横条使用同一量程。发送前的时间包括等待上一条回答和客户端调度。前缀只有在上条请求完成后才可能复用。</small>
+</section>
+<section>
+<div class="line"><h2>哪些请求变化最大？</h2><select id="sort" aria-label="排序"><option value="gain">提前最多</option><option value="loss">推迟最多</option></select></div>
+<table><thead><tr><th>轮次 · 编号</th><th>按时发送</th><th>等上条收完</th><th>提前量</th></tr></thead><tbody id="pairs"></tbody></table>
+<small>从计划时刻计到首字。提前量为负表示等待组更慢。点击编号可以在上方查看时间组成。</small>
+</section>
+<footer>OASST1 · RTX 4070 Laptop · 8 个执行槽 · 每秒 6 条 <span><a href="paired.csv">配对数据</a>　<a href="summary.csv">汇总表</a></span></footer>
+</main>
+<script>
+const data=/*DATA*/, $=id=>document.getElementById(id), arms=["open","serial"], names=["按时发送","等上条收完"];
+const key=r=>r.trial+"-"+r.index,fmt=x=>x.toFixed(1);
+const label=r=>"第 "+r.trial+" 轮 · "+(r.index+1)+" · "+(r.turns===5?"追问":"首轮");
+let group=[];
+function render(){
+ const chosen=group.find(r=>key(r)===$("pick").value);
+ const max=Math.max(...arms.map(a=>chosen[a+"_planned_ttft_ms"]));
+ $("bars").innerHTML=arms.map((a,i)=>{
+  const lag=chosen[a+"_lag_ms"],first=chosen[a+"_ttft_ms"];
+  return '<div class="line"><b>'+names[i]+'</b><strong>'+fmt(lag+first)+' ms</strong></div>'+
+   '<div class="track"><i style="width:'+100*lag/max+'%"></i><b style="width:'+100*first/max+'%"></b></div>'+
+   '<div class="line"><span>发送前 '+fmt(lag)+' ms · 发送后 '+fmt(first)+' ms · 复用 '+chosen[a+"_reused"]+' token</span></div><br>';
+ }).join("");
+ $("info").textContent="会话 "+(chosen.session+1)+" · 输入 "+chosen.prompt+" token · 等待组"+(chosen.saved_ms>=0?"提前":"推迟")+fmt(Math.abs(chosen.saved_ms))+" ms";
+ const direction=$("sort").value==="gain"?1:-1;
+ $("pairs").innerHTML=[...group].sort((a,b)=>direction*(b.saved_ms-a.saved_ms)).slice(0,8).map(r=>
+  '<tr class="'+(r===chosen?"focus":"")+'"><td><button data-id="'+key(r)+'">'+r.trial+' · '+(r.index+1)+'</button></td><td>'+fmt(r.open_planned_ttft_ms)+
+  '</td><td>'+fmt(r.serial_planned_ttft_ms)+'</td><td class="'+(r.saved_ms>=0?"gain":"loss")+'">'+fmt(r.saved_ms)+'</td></tr>').join("");
+}
+function draw(){
+ const t=$("trial").value,s=$("scope").value;
+ group=data.filter(r=>(t==="all"||r.trial===+t)&&(s==="all"||r.turns===+s));
+ const count=fn=>group.filter(fn).length,p95=k=>fmt(group.map(r=>r[k]).sort((a,b)=>a-b)[Math.ceil(.95*group.length)-1]);
+ const lines=[["从计划算首字 P95",a=>p95(a+"_planned_ttft_ms")],["从发送算首字 P95",a=>p95(a+"_ttft_ms")],
+ ["TPOT P95",a=>p95(a+"_tpot_ms")],["同时达标",a=>count(r=>r[a+"_met"])+" / "+group.length]];
+ if(s!=="3")lines.push(["追问命中",a=>count(r=>r[a+"_reused"]>0)+" / "+count(r=>r.turns===5)]);
+ $("summary").innerHTML=lines.map(([name,fn])=>"<tr><td>"+name+"</td>"+arms.map(a=>"<td>"+fn(a)+"</td>").join("")+"</tr>").join("");
+ $("note").textContent="等待组有 "+count(r=>r.held_ms>0)+" 条因前一条未收完而延后发送。与按时发送组逐条比较，"+count(r=>r.saved_ms>0)+" 条首字提前，"+count(r=>r.saved_ms<0)+" 条推迟。";
+ $("pick").innerHTML=group.map(r=>'<option value="'+key(r)+'">'+label(r)+'</option>').join("");
+ $("pick").value=key([...group].sort((a,b)=>b.held_ms-a.held_ms)[0]);
+ render();
+}
+$("trial").onchange=$("scope").onchange=draw;
+$("pick").onchange=$("sort").onchange=render;
+$("pairs").onclick=e=>{if(e.target.dataset.id){$("pick").value=e.target.dataset.id;render()}};
+$("reset").onclick=()=>{$("trial").value="all";$("scope").value="5";$("sort").value="gain";draw()};
+draw();
+</script>
+</body></html>
