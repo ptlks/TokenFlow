@@ -29,16 +29,18 @@ DIM = "#48616d"
 GRID = "#dce5e6"
 BG = "#f7f9f9"
 
-POLICIES = ("lru", "freq", "density")
+POLICIES = ("lru", "freq", "density", "decay")
 POLICY_LABELS = {
     "lru": "E0 (LRU)",
     "freq": "E1 (Freq)",
     "density": "E2 (Density)",
+    "decay": "E3 (Decay)",
 }
 POLICY_COLORS = {
     "lru": "#6f8490",
     "freq": "#c9861a",
-    "density": "#08796a",
+    "density": "#2d5baf",
+    "decay": "#08796a",
 }
 WORKLOADS = (
     "hot_short_vs_oneshot_long",
@@ -88,7 +90,7 @@ def first_number(*values):
 def fmt_compact(value):
     if value is None:
         return "n/a"
-    if abs(value) >= 10000:
+    if abs(value) >= 1000:
         return f"{value / 1000.0:.1f}k"
     return f"{value:,.0f}"
 
@@ -151,8 +153,13 @@ def export(fig, out_dir, name):
     out_dir.mkdir(parents=True, exist_ok=True)
     png = out_dir / f"{name}.png"
     pdf = out_dir / f"{name}.pdf"
-    fig.savefig(png, dpi=300)
-    fig.savefig(pdf, metadata={"CreationDate": None, "ModDate": None})
+    fig.savefig(png, dpi=300, bbox_inches="tight", pad_inches=0.14)
+    fig.savefig(
+        pdf,
+        bbox_inches="tight",
+        pad_inches=0.14,
+        metadata={"CreationDate": None, "ModDate": None},
+    )
     plt.close(fig)
     return png, pdf
 
@@ -203,6 +210,24 @@ def policy_block(table, policy):
     return as_dict(as_dict(table).get(policy))
 
 
+def summary_policies(summary):
+    by_budget = as_dict(summary.get("by_budget"))
+    config = as_dict(summary.get("config"))
+    present = set()
+    configured = config.get("policies")
+    if isinstance(configured, list):
+        present.update(item for item in configured if isinstance(item, str))
+    for budget_block in by_budget.values():
+        present.update(as_dict(budget_block).keys())
+    policies = [
+        policy
+        for policy in POLICIES
+        if policy in present
+        and any(policy_block(block, policy) for block in by_budget.values())
+    ]
+    return policies or ["lru"]
+
+
 def top_block(summary, budget, policy):
     by_budget = as_dict(summary.get("by_budget"))
     return policy_block(by_budget.get(str(budget)), policy)
@@ -231,6 +256,8 @@ def ttft_value(block, metric):
 
 def collect_plot_data(summary):
     config = as_dict(summary.get("config"))
+    policies = summary_policies(summary)
+    candidate_policies = [policy for policy in policies if policy != "lru"]
     budgets = config_budgets(summary)
     if not budgets:
         raise SystemExit("summary.json contains no budgets")
@@ -250,7 +277,7 @@ def collect_plot_data(summary):
             ("prefill_tokens", "Prefill"),
         ):
             values = {}
-            for policy in POLICIES:
+            for policy in policies:
                 block = workload_block(summary, workload, tight, policy)
                 values[policy] = to_float(block.get(metric))
             token_groups.append(
@@ -267,7 +294,7 @@ def collect_plot_data(summary):
         for metric, suffix in (("mean", "Mean"), ("p95", "P95")):
             values = {
                 policy: ttft_value(top_block(summary, budget, policy), metric)
-                for policy in POLICIES
+                for policy in policies
             }
             ttft_groups.append(
                 (
@@ -282,46 +309,53 @@ def collect_plot_data(summary):
             continue
         values = {
             policy: to_float(top_block(summary, budget, policy).get("prefix_evictions"))
-            for policy in POLICIES
+            for policy in policies
         }
         eviction_groups.append((f"{regime}\n{budget}", values))
 
-    tight_density_notes = []
-    for workload in WORKLOADS:
-        block = workload_block(summary, workload, tight, "density")
-        reductions = as_dict(block.get("reduction_pct_vs_lru"))
-        reused = to_float(reductions.get("reused_prompt_tokens"))
-        prefill = to_float(reductions.get("prefill_tokens"))
-        tight_density_notes.append(
-            f"{WORKLOAD_SHORT.get(workload, workload)}: "
-            f"reuse {fmt_signed_pct(reused)}  prefill {fmt_signed_pct(prefill)}"
-        )
+    highlight_policy = None
+    for preferred in ("decay", "density", "freq"):
+        if preferred in candidate_policies:
+            highlight_policy = preferred
+            break
+    tight_highlight_notes = []
+    if highlight_policy is not None:
+        for workload in WORKLOADS:
+            block = workload_block(summary, workload, tight, highlight_policy)
+            reductions = as_dict(block.get("reduction_pct_vs_lru"))
+            reused = to_float(reductions.get("reused_prompt_tokens"))
+            prefill = to_float(reductions.get("prefill_tokens"))
+            tight_highlight_notes.append(
+                f"{WORKLOAD_SHORT.get(workload, workload)}: "
+                f"reuse {fmt_signed_pct(reused)}  prefill {fmt_signed_pct(prefill)}"
+            )
 
     preregistered = as_dict(summary.get("preregistered"))
     verdicts = as_dict(preregistered.get("verdicts"))
-    if not verdicts:
-        verdicts = {}
-        for policy in ("freq", "density"):
-            tight_block = top_block(summary, tight, policy)
-            loose_block = top_block(summary, loose, policy)
-            verdicts[policy] = {
-                "tight_benefit_gate_met": bool(
-                    tight_block.get("benefit_gate_met")
-                ),
-                "loose_no_obvious_degradation": bool(
-                    loose_block.get("no_obvious_degradation")
-                ),
-                "passed": bool(
-                    tight_block.get("benefit_gate_met")
-                    and loose_block.get("no_obvious_degradation")
-                ),
-            }
+    verdicts = dict(verdicts)
+    for policy in candidate_policies:
+        if policy in verdicts:
+            continue
+        tight_block = top_block(summary, tight, policy)
+        loose_block = top_block(summary, loose, policy)
+        verdicts[policy] = {
+            "tight_benefit_gate_met": bool(
+                tight_block.get("benefit_gate_met")
+            ),
+            "loose_no_obvious_degradation": bool(
+                loose_block.get("no_obvious_degradation")
+            ),
+            "passed": bool(
+                tight_block.get("benefit_gate_met")
+                and loose_block.get("no_obvious_degradation")
+            ),
+        }
 
     regression_items = as_list(preregistered.get("regression_counterexamples"))
     if not regression_items:
         regression_items = []
         for budget in budgets:
-            for policy in ("freq", "density"):
+            for policy in candidate_policies:
                 block = top_block(summary, budget, policy)
                 for item in as_list(block.get("regressions")):
                     item = as_dict(item)
@@ -343,6 +377,7 @@ def collect_plot_data(summary):
 
     return {
         "config": config,
+        "policies": policies,
         "generated_at": summary.get("generated_at"),
         "budgets": budgets,
         "tight": tight,
@@ -350,7 +385,8 @@ def collect_plot_data(summary):
         "token_groups": token_groups,
         "ttft_groups": ttft_groups,
         "eviction_groups": eviction_groups,
-        "tight_density_notes": tight_density_notes,
+        "highlight_policy": highlight_policy,
+        "tight_highlight_notes": tight_highlight_notes,
         "verdicts": verdicts,
         "regression_items": regression_items,
     }
@@ -359,19 +395,22 @@ def collect_plot_data(summary):
 def draw_policy_bars(
     ax,
     groups,
+    policies,
     colors,
     formatter,
     *,
     width=0.24,
     stride=0.26,
-    label_size=7.4,
+    label_size=6.6,
     directions=None,
+    stagger=True,
 ):
     max_value = 0.0
+    center = (len(policies) - 1) / 2.0
     for group_index, (_label, values) in enumerate(groups):
         finite = [
             (policy, values.get(policy))
-            for policy in POLICIES
+            for policy in policies
             if values.get(policy) is not None
         ]
         best_policy = None
@@ -379,28 +418,31 @@ def draw_policy_bars(
             direction = directions[group_index]
             chooser = max if direction == "higher" else min
             best_policy = chooser(finite, key=lambda item: item[1])[0]
-        for policy_index, policy in enumerate(POLICIES):
+        for policy_index, policy in enumerate(policies):
             value = values.get(policy)
             height = max(0.0, value) if value is not None else 0.0
             if value is not None and value > max_value:
                 max_value = value
-            x = group_index + (policy_index - 1) * stride
+            x = group_index + (policy_index - center) * stride
             is_best = policy == best_policy
             bars = ax.bar(
                 [x],
                 [height],
                 width=width,
-                color=colors[policy],
+                color=colors.get(policy, POLICY_COLORS["lru"]),
                 zorder=3,
                 edgecolor=INK if is_best else "white",
                 linewidth=1.4 if is_best else 0.5,
             )
+            # Alternate the label height so equal-height neighbouring bars
+            # never collide horizontally.
+            padding = 3 + ((policy_index % 2) * 9 if stagger else 0)
             ax.bar_label(
                 bars,
                 labels=[
                     formatter(value) if value is not None else "n/a"
                 ],
-                padding=3,
+                padding=padding,
                 fontsize=label_size,
                 color=INK,
                 weight="bold",
@@ -408,7 +450,7 @@ def draw_policy_bars(
     return max_value
 
 
-def regression_text_lines(data, width=170, limit=4):
+def regression_text_lines(data, width=200, limit=3):
     items = data["regression_items"]
     if not items:
         return ["Regression counterexamples: none observed."]
@@ -452,6 +494,8 @@ def regression_text_lines(data, width=170, limit=4):
 
 def draw_prefix_evict(plot_data, out_dir):
     config = plot_data["config"]
+    policies = plot_data["policies"]
+    highlight_policy = plot_data.get("highlight_policy")
     tight = plot_data["tight"]
     loose = plot_data["loose"]
     budgets = plot_data["budgets"]
@@ -462,13 +506,14 @@ def draw_prefix_evict(plot_data, out_dir):
     gpu = gpu_name(config.get("gpu"))
     generated = plot_data.get("generated_at") or "n/a"
 
+    gate_text = (
+        "Pre-registered gate: tight-budget aggregate across all 3 workloads vs E0 "
+        ">= 5% in reused or prefill tokens, no workload reused regression > 10%; "
+        "loose-budget no metric worsens by >= 5%. All regressions retained."
+    )
     footer_lines = [
-        (
-            "Pre-registered gate: tight-budget reduction vs E0 >= 5% in reused tokens, "
-            "prefill tokens, or hot-session TTFT P95; loose-budget no metric worsens "
-            "by >= 5%. All regressions are retained."
-        ),
-        *regression_text_lines(plot_data, width=165, limit=3),
+        *textwrap.wrap(gate_text, width=205),
+        *regression_text_lines(plot_data, width=205, limit=2),
         (
             f"Config: budgets={','.join(str(b) for b in budgets)} "
             f"(tight={tight}, loose={loose}) | trials={trials} | "
@@ -478,57 +523,70 @@ def draw_prefix_evict(plot_data, out_dir):
     ]
     footer_lines = footer_lines[:6]
 
+    policy_count = len(policies)
+    fig_width = 22.8 if policy_count >= 4 else 19.8
+    fig_height = 9.3 if policy_count >= 4 else 8.6
     fig, axes = plt.subplots(
         1,
         3,
-        figsize=(19.6, 8.3),
-        gridspec_kw={"width_ratios": [1.65, 1.16, 0.88]},
+        figsize=(fig_width, fig_height),
+        gridspec_kw={"width_ratios": [1.88, 1.12, 0.98]},
     )
     fig.subplots_adjust(
-        top=0.785,
-        bottom=0.235,
-        left=0.043,
-        right=0.985,
-        wspace=0.28,
+        top=0.775,
+        bottom=0.275,
+        left=0.042,
+        right=0.972,
+        wspace=0.32,
     )
     fig.text(
-        0.043,
-        0.955,
+        0.042,
+        0.965,
         "TokenFlow    /    PHASE 3 PREFIX EVICTION",
-        color=POLICY_COLORS["density"],
+        color=POLICY_COLORS.get(
+            highlight_policy or "density",
+            POLICY_COLORS["decay"],
+        ),
         weight="bold",
         fontsize=11,
     )
+    title = "Cost-Aware Prefix Eviction: " + " vs ".join(
+        POLICY_LABELS.get(policy, policy).replace(" (", " ").replace(")", "")
+        for policy in policies
+    )
     fig.text(
-        0.043,
-        0.893,
-        "Cost-Aware Prefix Eviction: E0 LRU vs E1 Freq vs E2 Density",
-        fontsize=20.0,
+        0.042,
+        0.902,
+        title,
+        fontsize=19.5 if policy_count >= 4 else 20.0,
         weight="bold",
         color=INK,
     )
     fig.text(
-        0.043,
-        0.845,
+        0.042,
+        0.852,
         (
             "Feature A generated KV enabled  |  fixed-history replay with identical "
             "input sequence and access order  |  tight vs loose prefix budget"
         ),
         color=DIM,
-        fontsize=10.3,
+        fontsize=10.1,
     )
     fig.legend(
         handles=[
-            Patch(facecolor=POLICY_COLORS[policy], label=POLICY_LABELS[policy])
-            for policy in POLICIES
+            Patch(
+                facecolor=POLICY_COLORS.get(policy, POLICY_COLORS["lru"]),
+                label=POLICY_LABELS.get(policy, policy),
+            )
+            for policy in policies
         ],
         loc="upper right",
-        bbox_to_anchor=(0.985, 0.963),
+        bbox_to_anchor=(0.982, 0.970),
         frameon=False,
-        ncol=3,
-        fontsize=8.9,
+        ncol=policy_count,
+        fontsize=8.4 if policy_count >= 4 else 8.9,
         handlelength=1.0,
-        columnspacing=1.25,
+        columnspacing=1.15,
     )
 
     # Panel A: tight-budget reused/prefill tokens per workload segment.
@@ -540,9 +598,12 @@ def draw_prefix_evict(plot_data, out_dir):
     token_max = draw_policy_bars(
         ax_a,
         plot_data["token_groups"],
+        policies,
         POLICY_COLORS,
         fmt_compact,
-        label_size=6.8,
+        width=0.18 if policy_count >= 4 else 0.23,
+        stride=0.23 if policy_count >= 4 else 0.26,
+        label_size=6.1 if policy_count >= 4 else 6.6,
         directions=directions,
     )
     ax_a.set_xlim(-0.55, len(plot_data["token_groups"]) - 0.45)
@@ -573,24 +634,29 @@ def draw_prefix_evict(plot_data, out_dir):
         pad=12,
         color=INK,
     )
-    ax_a.text(
-        0.015,
-        0.975,
-        "\n".join(["E2 (Density) vs E0 (LRU), tight budget:"] + plot_data["tight_density_notes"]),
-        transform=ax_a.transAxes,
-        ha="left",
-        va="top",
-        fontsize=6.9,
-        color=INK,
-        zorder=8,
-        bbox=dict(
-            boxstyle="round,pad=0.32",
-            facecolor="white",
-            edgecolor="#cfdadc",
-            linewidth=0.8,
-            alpha=0.96,
-        ),
-    )
+    if highlight_policy is not None and plot_data["tight_highlight_notes"]:
+        highlight_label = POLICY_LABELS.get(highlight_policy, highlight_policy)
+        ax_a.text(
+            0.015,
+            0.975,
+            "\n".join(
+                [f"{highlight_label} vs E0 (LRU), tight budget:"]
+                + plot_data["tight_highlight_notes"]
+            ),
+            transform=ax_a.transAxes,
+            ha="left",
+            va="top",
+            fontsize=6.4 if policy_count >= 4 else 6.8,
+            color=INK,
+            zorder=8,
+            bbox=dict(
+                boxstyle="round,pad=0.30",
+                facecolor="white",
+                edgecolor="#cfdadc",
+                linewidth=0.8,
+                alpha=0.96,
+            ),
+        )
 
     # Panel B: hot-session follow-up client TTFT mean/P95 at both budgets.
     ax_b = axes[1]
@@ -598,13 +664,16 @@ def draw_prefix_evict(plot_data, out_dir):
     ttft_max = draw_policy_bars(
         ax_b,
         plot_data["ttft_groups"],
+        policies,
         POLICY_COLORS,
         fmt_one,
-        label_size=6.9,
+        width=0.16 if policy_count >= 4 else 0.21,
+        stride=0.22 if policy_count >= 4 else 0.25,
+        label_size=6.0 if policy_count >= 4 else 6.5,
         directions=["lower"] * len(plot_data["ttft_groups"]),
     )
     ax_b.set_xlim(-0.55, len(plot_data["ttft_groups"]) - 0.45)
-    ax_b.set_ylim(0, ttft_max * 1.25 if ttft_max > 0 else 1.0)
+    ax_b.set_ylim(0, ttft_max * 1.30 if ttft_max > 0 else 1.0)
     if len(plot_data["ttft_groups"]) >= 4:
         ax_b.axvline(
             1.5,
@@ -635,11 +704,12 @@ def draw_prefix_evict(plot_data, out_dir):
     eviction_max = draw_policy_bars(
         ax_c,
         plot_data["eviction_groups"],
+        policies,
         POLICY_COLORS,
         fmt_int,
-        width=0.26,
-        stride=0.29,
-        label_size=7.2,
+        width=0.22 if policy_count >= 4 else 0.26,
+        stride=0.26 if policy_count >= 4 else 0.29,
+        label_size=6.7 if policy_count >= 4 else 7.2,
         directions=["lower"] * len(plot_data["eviction_groups"]),
     )
     ax_c.set_xlim(-0.58, len(plot_data["eviction_groups"]) - 0.42)
@@ -663,25 +733,39 @@ def draw_prefix_evict(plot_data, out_dir):
         color=INK,
     )
     verdict_lines = ["Pre-registered verdicts:"]
-    for policy in ("freq", "density"):
+    candidates = [policy for policy in policies if policy != "lru"]
+    for policy in candidates:
         verdict = as_dict(plot_data["verdicts"].get(policy))
+        label = POLICY_LABELS.get(policy, policy)
         if not verdict:
-            verdict_lines.append(f"{POLICY_LABELS[policy]}: n/a")
+            verdict_lines.append(f"{label}: n/a")
             continue
-        tight_gate = bool(verdict.get("tight_benefit_gate_met"))
+        aggregate_benefit = verdict.get(
+            "tight_aggregate_benefit_met",
+            verdict.get("tight_benefit_gate_met"),
+        )
         loose_guard = bool(verdict.get("loose_no_obvious_degradation"))
         passed = bool(verdict.get("passed"))
-        verdict_lines.append(
-            f"{POLICY_LABELS[policy]}: benefit={tight_gate}, "
-            f"loose-guard={loose_guard} -> {'PASS' if passed else 'FAIL'}"
-        )
+        severe_ok = verdict.get("tight_no_severe_reuse_regression")
+        if severe_ok is None:
+            verdict_lines.append(
+                f"{label}: benefit={bool(aggregate_benefit)}, "
+                f"loose-guard={loose_guard} -> "
+                f"{'PASS' if passed else 'FAIL'}"
+            )
+        else:
+            verdict_lines.append(
+                f"{label}: benefit={bool(aggregate_benefit)}, "
+                f"severe-ok={bool(severe_ok)}, loose-guard={loose_guard} -> "
+                f"{'PASS' if passed else 'FAIL'}"
+            )
     regression_count = len(plot_data["regression_items"])
     verdict_lines.append(
         f"Regression counterexamples: {regression_count} (see report.md)"
     )
     has_failure = any(
         not bool(as_dict(plot_data["verdicts"].get(policy)).get("passed", False))
-        for policy in ("freq", "density")
+        for policy in candidates
     )
     ax_c.text(
         0.02,
@@ -690,7 +774,7 @@ def draw_prefix_evict(plot_data, out_dir):
         transform=ax_c.transAxes,
         ha="left",
         va="top",
-        fontsize=6.7,
+        fontsize=6.3 if policy_count >= 4 else 6.7,
         color=INK,
         zorder=8,
         bbox=dict(
@@ -706,15 +790,18 @@ def draw_prefix_evict(plot_data, out_dir):
         ),
     )
 
-    footer_y = 0.185
-    footer_step = 0.031
+    footer_y = 0.195
+    footer_step = min(
+        0.030,
+        max(0.018, (footer_y - 0.035) / max(1, len(footer_lines) - 1)),
+    )
     for index, line in enumerate(footer_lines):
         fig.text(
-            0.043,
+            0.042,
             footer_y - index * footer_step,
             line,
             color=DIM,
-            fontsize=7.9,
+            fontsize=7.2,
         )
 
     return export(fig, out_dir, "prefix_evict")

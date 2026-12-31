@@ -25,9 +25,11 @@ ENGINE_SLOTS = 4
 PREFIX_SLOTS = 4
 PREFIX_TOKENS = 1024
 CHUNK_TOKENS = 64
-POLICIES = ("lru", "freq", "density")
+POLICIES = ("lru", "freq", "density", "decay")
 HOT_MAX_TOKENS = 8
 LONG_MAX_TOKENS = 160
+SHIFT_MAX_TOKENS = 8
+SHIFT_B_ROUNDS = 2
 
 
 def rejected(env):
@@ -66,9 +68,16 @@ def check_startup_validation():
             "TOKENFLOW_PREFIX_EVICT": "density",
         }
     )
+    rejected(
+        {
+            **base,
+            "TOKENFLOW_PREFIX_TOKENS": "0",
+            "TOKENFLOW_PREFIX_EVICT": "decay",
+        }
+    )
     print(
         "startup validation passed: evict=magic rejected; "
-        "evict=density rejects prefix_tokens=0",
+        "evict=density and evict=decay reject prefix_tokens=0",
         flush=True,
     )
 
@@ -225,6 +234,20 @@ def long_messages():
     ]
 
 
+def shift_messages(group, index):
+    filler = (" a" if group == "A" else " b") * 160
+    return [
+        {
+            "role": "user",
+            "content": (
+                filler
+                + f"\nShift {group}{index}: What is {40 + index} + "
+                f"{60 + index}? Output only the number."
+            ),
+        }
+    ]
+
+
 def run_policy(policy):
     label = f"prefix_evict={policy}"
     with instance(
@@ -359,20 +382,135 @@ def run_policy(policy):
         return result
 
 
+def run_hotspot_shift_smoke(policy="decay"):
+    """Lightweight real-machine hotspot-shift smoke check for one policy."""
+    label = f"hotspot_shift_smoke={policy}"
+    with instance(
+        "fcfs",
+        slots=SLOTS,
+        engine_slots=ENGINE_SLOTS,
+        prefix_slots=PREFIX_SLOTS,
+        prefix_tokens=PREFIX_TOKENS,
+        prefix_generated=True,
+        prefix_evict=policy,
+        chunk_tokens=CHUNK_TOKENS,
+        request_timing=True,
+    ):
+        state = idle()
+        assert state.get("prefix_evict") == policy, (
+            label,
+            state.get("prefix_evict"),
+        )
+        assert state["prefix_limit"] == PREFIX_TOKENS, (label, state)
+        assert state["prefix_slots"] == PREFIX_SLOTS, (label, state)
+        assert state["prefix_generated"] is True, (label, state)
+        assert state["prefix_fallbacks"] == 0, (label, state)
+        start_evictions = state["prefix_evictions"]
+
+        # Build hot group A, then shift the hot set to group B.
+        for index in range(1, 4):
+            key = f"A{index}"
+            cold = chat(shift_messages("A", index), SHIFT_MAX_TOKENS, key)
+            check_record(cold, f"{label}/{key}/cold")
+            warm = chat(shift_messages("A", index), SHIFT_MAX_TOKENS, key)
+            reused = check_record(warm, f"{label}/{key}/warm")
+            assert reused > 0, (label, key, "group A second access did not reuse prefix")
+            after = idle()
+            assert after["prefix_fallbacks"] == 0, (label, key, after)
+            assert after["idle_prefix_tokens"] <= PREFIX_TOKENS, (label, key, after)
+
+        post_shift_reused = {}
+        for round_index in range(1, SHIFT_B_ROUNDS + 1):
+            for index in range(1, 4):
+                key = f"B{index}"
+                record = chat(
+                    shift_messages("B", index),
+                    SHIFT_MAX_TOKENS,
+                    key,
+                )
+                reused = check_record(
+                    record,
+                    f"{label}/{key}/round{round_index}",
+                )
+                if round_index == SHIFT_B_ROUNDS:
+                    post_shift_reused[key] = reused
+                after = idle()
+                assert after["prefix_fallbacks"] == 0, (
+                    label,
+                    key,
+                    round_index,
+                    after,
+                )
+                assert after["idle_prefix_tokens"] <= PREFIX_TOKENS, (
+                    label,
+                    key,
+                    round_index,
+                    after,
+                )
+                assert after.get("prefix_evict") == policy, (
+                    label,
+                    key,
+                    after.get("prefix_evict"),
+                )
+
+        final = idle()
+        assert final["prefix_fallbacks"] == 0, (label, final)
+        assert final["idle_prefix_tokens"] <= PREFIX_TOKENS, (label, final)
+        post_shift_total = sum(post_shift_reused.values())
+        assert post_shift_total > 0, (
+            label,
+            "bounded-window policy did not recover reuse after hotspot shift",
+            post_shift_reused,
+        )
+        result = {
+            "post_shift_reused": post_shift_reused,
+            "post_shift_reused_total": post_shift_total,
+            "evictions_total": final["prefix_evictions"] - start_evictions,
+            "idle_prefix_tokens_final": final["idle_prefix_tokens"],
+        }
+        print(
+            f"{label}: post_shift_reused={post_shift_reused} "
+            f"post_shift_total={post_shift_total} "
+            f"evictions_total={result['evictions_total']} "
+            f"idle_prefix_tokens={final['idle_prefix_tokens']}",
+            flush=True,
+        )
+        return result
+
+
 def run():
     check_startup_validation()
     results = {policy: run_policy(policy) for policy in POLICIES}
     lru = results["lru"]["post_reused_total"]
     density = results["density"]["post_reused_total"]
+    decay = results["decay"]["post_reused_total"]
     assert density >= lru, (
         "E2 density post-interference reuse below E0 lru in deterministic hot scenario",
         lru,
         density,
     )
+    assert decay >= lru, (
+        "E3 decay post-interference reuse below E0 lru in deterministic hot scenario",
+        lru,
+        decay,
+    )
+    shift = run_hotspot_shift_smoke("decay")
+    print(
+        "4-policy HTTP summary: "
+        + ", ".join(
+            f"{policy}: post_total={results[policy]['post_reused_total']} "
+            f"evictions={results[policy]['evictions_total']}"
+            for policy in POLICIES
+        ),
+        flush=True,
+    )
     print(
         "prefix_evict HTTP checks passed: startup validation, /metrics prefix_evict, "
         "no fallbacks, idle<=1024, long one-shot triggers eviction, "
-        f"post-reuse density({density}) >= lru({lru})",
+        f"post-reuse density({density}) >= lru({lru}), "
+        f"decay({decay}) >= lru({lru}), "
+        f"decay hotspot_shift smoke post_shift_total="
+        f"{shift['post_shift_reused_total']}",
         flush=True,
     )
 

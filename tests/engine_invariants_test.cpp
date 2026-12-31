@@ -342,7 +342,8 @@ public:
     }
 
     void run() {
-        for (int i=0;i<512;++i) poll(true);
+        const int rounds=bus.prefix_generated ? 2048 : 512;
+        for (int i=0;i<rounds;++i) poll(true);
         for (int i=0;i<256 && !jobs.empty();++i) poll(false);
         check(scheduler.active().empty() && scheduler.waiting().empty() && scheduler.used()==0);
         check(bus.outstanding==0 && bus.prefix_defer_active==0);
@@ -425,12 +426,13 @@ void admission_queues() {
 
 int main() try {
     unsigned seed=12012;
-    for (auto policy : {EvictPolicy::lru,EvictPolicy::freq,EvictPolicy::density}) {
+    for (auto policy : {EvictPolicy::lru,EvictPolicy::freq,EvictPolicy::density,EvictPolicy::decay}) {
         Simulation(policy,0,false,false,seed++).run();
         Simulation(policy,0,true,false,seed++).run();
         Simulation(policy,64,true,false,seed++).run();
+        if (policy==EvictPolicy::density || policy==EvictPolicy::decay)
+            Simulation(policy,64,true,true,seed++).run();
     }
-    Simulation(EvictPolicy::density,64,true,true,seed).run();
     admission_queues();
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';

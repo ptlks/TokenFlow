@@ -4,12 +4,13 @@ Policies:
     E0 = lru      (baseline)
     E1 = freq
     E2 = density
+    E3 = decay
 
 Feature A (generated answer KV) is enabled for every policy
 (TOKENFLOW_PREFIX_GENERATED=1).  A single cache-off server first generates the
 fixed histories; every policy/budget/trial then replays exactly the same input
 sequence and access order.  Trial order is rotated deterministically among
-lru / freq / density.
+lru / freq / density / decay.
 
 Three workload segments are covered:
   * hot_short_vs_oneshot_long: 3 short hot sessions repeatedly interleaved,
@@ -34,11 +35,13 @@ from serving import device
 
 
 SCHEMA = "tokenflow-prefix-evict-v1"
-POLICIES = ("lru", "freq", "density")
+POLICIES = ("lru", "freq", "density", "decay")
+CANDIDATE_POLICIES = tuple(policy for policy in POLICIES if policy != "lru")
 POLICY_LABELS = {
     "lru": "E0 (LRU)",
     "freq": "E1 (Freq)",
     "density": "E2 (Density)",
+    "decay": "E3 (Decay)",
 }
 WORKLOADS = (
     "hot_short_vs_oneshot_long",
@@ -76,6 +79,8 @@ LONG_INSERT_ROUNDS = (3, 6)
 
 BENEFIT_GATE_PCT = 5.0
 DEGRADATION_TOLERANCE_PCT = 5.0
+SEVERE_REUSE_REGRESSION_PCT = 10.0
+BENEFIT_METRICS = ("reused_prompt_tokens", "prefill_tokens")
 GUARD_METRICS = (
     "reused_prompt_tokens",
     "prefill_tokens",
@@ -743,14 +748,9 @@ def annotate_comparison(candidate, baseline, *, is_baseline=False):
         else:
             deltas[metric] = None
             reductions[metric] = None
-    benefit_metrics = (
-        "reused_prompt_tokens",
-        "prefill_tokens",
-        "hot_ttft_ms_p95",
-    )
     available = [
         reductions.get(metric)
-        for metric in benefit_metrics
+        for metric in BENEFIT_METRICS
         if reductions.get(metric) is not None
     ]
     benefit_gate_met = (
@@ -786,7 +786,6 @@ def annotate_comparison(candidate, baseline, *, is_baseline=False):
         "benefit_gate_metrics_pct": {
             "reused_prompt_tokens": reductions.get("reused_prompt_tokens"),
             "prefill_tokens": reductions.get("prefill_tokens"),
-            "hot_ttft_ms_p95": reductions.get("hot_ttft_ms_p95"),
         },
         "benefit_gate_threshold_pct": BENEFIT_GATE_PCT,
         "benefit_gate_met": benefit_gate_met,
@@ -853,7 +852,7 @@ def collect_regression_counterexamples(by_budget, workload_tables, budgets):
     counterexamples = []
     for budget in budgets:
         key = str(budget)
-        for policy in ("freq", "density"):
+        for policy in CANDIDATE_POLICIES:
             block = by_budget[key][policy]
             baseline = by_budget[key]["lru"]
             for metric, reduction in block["reduction_pct_vs_lru"].items():
@@ -888,6 +887,29 @@ def collect_regression_counterexamples(by_budget, workload_tables, budgets):
     return counterexamples
 
 
+def severe_reuse_regressions(workload_tables, budget, policy):
+    severe = []
+    key = str(budget)
+    for workload in WORKLOADS:
+        block = workload_tables[workload][key][policy]
+        baseline = workload_tables[workload][key]["lru"]
+        reduction = block["reduction_pct_vs_lru"].get("reused_prompt_tokens")
+        if (
+            reduction is not None
+            and reduction < -SEVERE_REUSE_REGRESSION_PCT
+        ):
+            severe.append(
+                {
+                    "workload": workload,
+                    "metric": "reused_prompt_tokens",
+                    "reduction_pct": reduction,
+                    "lru_value": baseline.get("reused_prompt_tokens"),
+                    "policy_value": block.get("reused_prompt_tokens"),
+                }
+            )
+    return severe
+
+
 def build_summary(args, gpu, generation_rows, samples, budgets=None):
     budgets = list(budgets if budgets is not None else args.budgets)
     annotate_matches_lru(samples)
@@ -913,20 +935,43 @@ def build_summary(args, gpu, generation_rows, samples, budgets=None):
             "by_budget": workload_tables[workload],
         }
     verdicts = {}
-    for policy in ("freq", "density"):
+    for policy in CANDIDATE_POLICIES:
         tight = by_budget[str(tight_budget)][policy]
         loose = by_budget[str(loose_budget)][policy]
+        tight_reductions = tight["reduction_pct_vs_lru"]
+        aggregate_benefit_metrics = {
+            metric: tight_reductions.get(metric)
+            for metric in BENEFIT_METRICS
+        }
+        aggregate_benefit_met = any(
+            value is not None and value >= BENEFIT_GATE_PCT
+            for value in aggregate_benefit_metrics.values()
+        )
+        severe = severe_reuse_regressions(
+            workload_tables,
+            tight_budget,
+            policy,
+        )
+        no_severe_reuse_regression = not severe
+        tight_benefit_gate_met = bool(
+            aggregate_benefit_met and no_severe_reuse_regression
+        )
         verdicts[policy] = {
             "label": POLICY_LABELS[policy],
             "tight_budget": tight_budget,
             "loose_budget": loose_budget,
-            "tight_benefit_gate_met": tight["benefit_gate_met"],
-            "tight_benefit_metrics_pct": tight["benefit_gate_metrics_pct"],
+            "tight_benefit_metrics_pct": aggregate_benefit_metrics,
+            "tight_benefit_gate_threshold_pct": BENEFIT_GATE_PCT,
+            "tight_aggregate_benefit_met": aggregate_benefit_met,
+            "tight_severe_reuse_regression_pct": SEVERE_REUSE_REGRESSION_PCT,
+            "tight_severe_reuse_regressions": severe,
+            "tight_no_severe_reuse_regression": no_severe_reuse_regression,
+            "tight_benefit_gate_met": tight_benefit_gate_met,
             "loose_no_obvious_degradation": loose["no_obvious_degradation"],
             "loose_degradation_flags": loose["degradation_flags"],
             "loose_reduction_pct": loose["reduction_pct_vs_lru"],
             "passed": bool(
-                tight["benefit_gate_met"] and loose["no_obvious_degradation"]
+                tight_benefit_gate_met and loose["no_obvious_degradation"]
             ),
         }
     generation_summary = {
@@ -968,9 +1013,11 @@ def build_summary(args, gpu, generation_rows, samples, budgets=None):
         "thresholds": {
             "benefit_gate_pct": BENEFIT_GATE_PCT,
             "degradation_tolerance_pct": DEGRADATION_TOLERANCE_PCT,
+            "severe_reuse_regression_pct": SEVERE_REUSE_REGRESSION_PCT,
             "benefit_gate_rule": (
-                "tight budget vs E0(lru): reused reduction >= 5% OR "
-                "prefill reduction >= 5% OR hot-session TTFT P95 reduction >= 5%"
+                "tight budget vs E0(lru), all three workload segments combined: "
+                "total reused reduction >= 5% OR total prefill reduction >= 5%, "
+                "AND no workload segment has reused-token regression > 10%"
             ),
             "loose_guard_rule": (
                 "loose budget vs E0(lru): none of reused, prefill, hot mean TTFT "
@@ -1032,6 +1079,11 @@ def render_report(summary):
     by_budget = summary["by_budget"]
     workloads = summary["workloads"]
     prereg = summary["preregistered"]
+    configured_policies = config.get("policies") or list(POLICIES)
+    policy_text = ", ".join(
+        f"{POLICY_LABELS.get(policy, policy).split()[0]}={policy}"
+        for policy in configured_policies
+    )
     lines = [
         "# Phase 3 Prefix Eviction Benchmark / 成本感知前缀淘汰对照报告",
         "",
@@ -1039,7 +1091,7 @@ def render_report(summary):
         "",
         "本报告只包含统计、长度、复用/预填充计数、客户端首字 TTFT、淘汰/回退计数和输出 "
         "SHA256 一致率，不包含任何提示词或模型回复原文。固定历史先由关闭缓存的实例生成，"
-        "随后 E0/E1/E2 以完全相同的输入序列与访问顺序回放。"
+        "随后 E0/E1/E2/E3 以完全相同的输入序列与访问顺序回放。"
         " / No prompt or model reply text is exported; fixed histories are "
         "generated once with the cache off, then every policy replays the same "
         "input sequence and access order.",
@@ -1049,7 +1101,7 @@ def render_report(summary):
         "|项 Item|值 Value|",
         "|---|---|",
         f"|schema|{config['schema']}|",
-        f"|策略 policies|E0=lru, E1=freq, E2=density|",
+        f"|策略 policies|{policy_text}|",
         f"|预算 budgets|{', '.join(str(budget) for budget in config['budgets'])} "
         f"(tight={config['tight_budget']}, loose={config['loose_budget']})|",
         f"|trial 数 / trials|{config['trials']} "
@@ -1067,12 +1119,14 @@ def render_report(summary):
         "",
         f"- 紧预算 / tight budget = `{prereg['tight_budget']}`，宽松预算 / loose budget = "
         f"`{prereg['loose_budget']}`。",
-        f"- 收益门槛 / benefit gate: 相对 `E0 (LRU)`，紧预算下总复用降幅 >= "
-        f"{prereg['benefit_gate_pct']:.0f}% 或总预填充降幅 >= "
-        f"{prereg['benefit_gate_pct']:.0f}% 或热点会话 TTFT P95 降幅 >= "
-        f"{prereg['benefit_gate_pct']:.0f}%。"
-        " / Tight-budget reduction >= 5% in reused tokens OR prefill tokens OR "
-        "hot-session TTFT P95.",
+        f"- 收益门槛 / benefit gate: 相对 `E0 (LRU)`，紧预算下全部三个负载段合并后的"
+        f"总复用降幅 >= {prereg['benefit_gate_pct']:.0f}% 或总预填充降幅 >= "
+        f"{prereg['benefit_gate_pct']:.0f}%，且任一负载段不得出现超过 "
+        f"{prereg.get('severe_reuse_regression_pct', SEVERE_REUSE_REGRESSION_PCT):.0f}% "
+        "的严重复用退化（防止 `hotspot_shift` 锁死）。"
+        " / Tight-budget aggregate reduction across all three workload segments "
+        ">= 5% in total reused tokens OR total prefill tokens, AND no workload "
+        "segment has a reused-token regression worse than 10%.",
         f"- 宽松预算守门 / loose guard: 总复用、总预填充、热点 TTFT 均值或 P95 任一项"
         f"相对 `E0 (LRU)` 退化 >= {prereg['degradation_tolerance_pct']:.0f}% 即视为明显退化。"
         " / No obvious degradation (>=5% worsening) at the loose budget.",
@@ -1192,14 +1246,21 @@ def render_report(summary):
         [
             "## 4. 预注册结论 / Pre-registered verdicts",
             "",
-            "|策略 Policy|紧预算|紧预算收益门槛|紧预算三项降幅% (reused/prefill/hotP95)|"
-            "宽松预算|宽松预算无明显退化|宽松预算退化标记|预注册通过|",
-            "|---|---:|---|---|---:|---|---|---|",
+            "|策略 Policy|紧预算|合并复用降幅%|合并预填充降幅%|总收益>=5%|"
+            "严重复用退化(>10%)|无严重复用退化|紧预算门槛|宽松预算|"
+            "宽松预算无明显退化|宽松预算退化标记|预注册通过|",
+            "|---|---:|---:|---:|---|---|---|---:|---:|---|---|---|",
         ]
     )
-    for policy in ("freq", "density"):
+    for policy in CANDIDATE_POLICIES:
         verdict = prereg["verdicts"][policy]
         metrics = verdict["tight_benefit_metrics_pct"]
+        severe = verdict.get("tight_severe_reuse_regressions") or []
+        severe_text = ", ".join(
+            f"{item.get('workload', 'n/a')}="
+            f"{fmt_pct(item.get('reduction_pct'))}"
+            for item in severe
+        ) or "none"
         flags = ", ".join(
             f"{metric}={value}"
             for metric, value in verdict["loose_degradation_flags"].items()
@@ -1207,10 +1268,12 @@ def render_report(summary):
         ) or "none"
         lines.append(
             f"|{POLICY_LABELS[policy]}|{verdict['tight_budget']}|"
+            f"{fmt_pct(metrics.get('reused_prompt_tokens'))}|"
+            f"{fmt_pct(metrics.get('prefill_tokens'))}|"
+            f"{verdict.get('tight_aggregate_benefit_met')}|"
+            f"{severe_text}|"
+            f"{verdict.get('tight_no_severe_reuse_regression')}|"
             f"{verdict['tight_benefit_gate_met']}|"
-            f"{fmt(metrics.get('reused_prompt_tokens'))} / "
-            f"{fmt(metrics.get('prefill_tokens'))} / "
-            f"{fmt(metrics.get('hot_ttft_ms_p95'))}|"
             f"{verdict['loose_budget']}|"
             f"{verdict['loose_no_obvious_degradation']}|{flags}|"
             f"{verdict['passed']}|"

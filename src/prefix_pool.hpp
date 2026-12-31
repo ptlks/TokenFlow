@@ -10,13 +10,14 @@
 #include <vector>
 
 namespace flow {
-enum class EvictPolicy { lru, freq, density };
+enum class EvictPolicy { lru, freq, density, decay };
 
 inline const char* evict_policy_name(EvictPolicy p) {
     switch (p) {
         case EvictPolicy::lru: return "lru";
         case EvictPolicy::freq: return "freq";
         case EvictPolicy::density: return "density";
+        case EvictPolicy::decay: return "decay";
     }
     throw std::invalid_argument("invalid prefix eviction policy");
 }
@@ -25,7 +26,8 @@ inline EvictPolicy parse_evict_policy(std::string_view s) {
     if (s=="lru") return EvictPolicy::lru;
     if (s=="freq") return EvictPolicy::freq;
     if (s=="density") return EvictPolicy::density;
-    throw std::invalid_argument("TOKENFLOW_PREFIX_EVICT must be lru, freq or density");
+    if (s=="decay") return EvictPolicy::decay;
+    throw std::invalid_argument("TOKENFLOW_PREFIX_EVICT must be lru, freq, density or decay");
 }
 
 inline std::vector<std::int32_t> committed_prefix_tokens(
@@ -73,8 +75,10 @@ private:
     struct EvictionRank {
         int slot=-1;
         std::uint64_t age=0, num=0, den=1;
+        bool warm=false;
 
         bool operator<(const EvictionRank& other) const {
+            if (warm!=other.warm) return !warm;
             const auto left=num*other.den, right=other.num*den;
             if (left!=right) return left<right;
             if (age!=other.age) return age<other.age;
@@ -98,13 +102,27 @@ private:
         stats.idle-=int(s.prompt.size());
         s=Slot{};
     }
-    EvictionRank eviction_rank(int k) const {
+    EvictionRank eviction_rank(int k, int allowed) const {
         const auto& slot=slots[k];
         EvictionRank rank{k,slot.age};
         if (policy==EvictPolicy::lru) return rank;
-        if (policy==EvictPolicy::density) {
+        if (policy==EvictPolicy::density || policy==EvictPolicy::decay) {
             rank.num=1;
             rank.den=std::max<std::uint64_t>(1,slot.prompt.size()/alignment);
+        }
+        if (policy==EvictPolicy::decay) {
+            bool recent_hit=false;
+            // next_access points past the newest keyed access, including misses.
+            for (std::size_t d=0;d<window;++d) {
+                const auto& entry=history[(next_access+window-1-d)%window];
+                if (entry.reused_chunks<=0 || entry.key!=slot.key) continue;
+                if (d<8) recent_hit=true;
+                const auto weight=8u>>(d/8);
+                rank.num+=std::uint64_t(entry.reused_chunks)*weight;
+            }
+            const bool probation=int(slot.prompt.size())<=allowed/2 && (clock-slot.age)<4;
+            rank.warm=recent_hit || probation;
+            return rank;
         }
         for (const auto& entry : history) {
             if (entry.reused_chunks<=0 || entry.key!=slot.key) continue;
@@ -117,12 +135,13 @@ private:
             EvictionRank victim;
             for (int k=0;k<width;++k) {
                 if (slots[k].prompt.empty()) continue;
-                const auto rank=eviction_rank(k);
+                const auto rank=eviction_rank(k,allowed);
                 if (victim.slot<0 || rank<victim) victim=rank;
             }
-            if (victim.slot<0) throw std::logic_error("invalid idle KV accounting");
-            trim(victim.slot,0);
-            forget(victim.slot);
+            const int i=victim.slot;
+            if (i<0 || slots[i].prompt.empty()) throw std::logic_error("invalid idle KV accounting");
+            trim(i,0);
+            forget(i);
             ++stats.evictions;
         }
     }
@@ -246,7 +265,6 @@ public:
             slot.source=in.source;
             stats.idle+=keep;
         }
-        // The just-retired prefix competes with all other idle slots.
         evict(allowed,trim);
     }
 };

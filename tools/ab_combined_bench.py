@@ -1,4 +1,4 @@
-"""A+B+E2 combined-stack benchmark (generated KV + shared-budget defer + density eviction).
+"""A+B+E combined-stack benchmark (generated KV + shared-budget defer + selected eviction).
 
 Four arms, all with FCFS, slots=4, prefix_slots=6, chunk_tokens=64 and a
 8192-token KV budget:
@@ -6,7 +6,12 @@ Four arms, all with FCFS, slots=4, prefix_slots=6, chunk_tokens=64 and a
     C1_base      : prefix_tokens=2048, prefix_generated=False, defer=0, step=0, evict=lru
     A_only       : prefix_tokens=2048, prefix_generated=True,  defer=0, step=0, evict=lru
     AB_lru       : prefix_tokens=2048, prefix_generated=True,  defer=300, v2=True, step=64, evict=lru
-    ABE_density  : prefix_tokens=2048, prefix_generated=True,  defer=300, v2=True, step=64, evict=density
+    ABE_density  : prefix_tokens=2048, prefix_generated=True,  defer=300, v2=True, step=64,
+                   evict=<--evict-policy>, default decay (E3)
+
+The fourth arm keeps the key name `ABE_density` so tools/plot_ab_combined.py
+continues to work unchanged; its actual prefix_evict policy is selected by
+`--evict-policy` (choices: freq / density / decay; default: decay).
 
 Workload: one combined replay that exercises all three mechanisms at once:
   * fixed histories for 3 hot multi-turn sessions (3 turns each), generated
@@ -15,7 +20,8 @@ Workload: one combined replay that exercises all three mechanisms at once:
   * same-key overlapping follow-up pairs inserted in the gaps between
     multi-turn cycles (Feature B V2 defer);
   * one-shot long-answer interference requests inserted in the gaps under a
-    tight 2048-token prefix budget (Phase 3 E2 density eviction protection).
+    tight 2048-token prefix budget (Phase 3 eviction protection for the
+    selected policy).
 
 Only statistics, token lengths, counters, timings and SHA256 digests are
 exported. Prompt text and model reply text never enter stdout, summary.json or
@@ -89,6 +95,44 @@ ARM_DESCRIPTIONS = {
     ),
 }
 ARMS = ("C1_base", "A_only", "AB_lru", "ABE_density")
+FOURTH_ARM_KEY = "ABE_density"
+EVICT_POLICY_CHOICES = ("freq", "density", "decay")
+EVICT_POLICY_TAGS = {
+    "lru": "E0",
+    "freq": "E1",
+    "density": "E2",
+    "decay": "E3",
+}
+EVICT_POLICY_LABELS = {
+    "lru": "E0 (LRU)",
+    "freq": "E1 (Freq)",
+    "density": "E2 (Density)",
+    "decay": "E3 (Decay)",
+}
+
+
+def selected_evict_policy(args):
+    return str(getattr(args, "evict_policy", "decay"))
+
+
+def make_arm_labels(evict_policy):
+    labels = dict(ARM_LABELS)
+    labels[FOURTH_ARM_KEY] = (
+        f"{FOURTH_ARM_KEY} (A + B + {evict_policy} eviction)"
+    )
+    return labels
+
+
+def make_arm_descriptions(evict_policy):
+    descriptions = dict(ARM_DESCRIPTIONS)
+    tag = EVICT_POLICY_TAGS.get(evict_policy, evict_policy.upper())
+    descriptions[FOURTH_ARM_KEY] = (
+        f"Full A+B+{tag} stack: generated answer KV + "
+        f"prefix_defer_v2(300 ms) + step_tokens=64 + "
+        f"{evict_policy} eviction"
+    )
+    return descriptions
+
 
 DEFER_KEYS = (
     "prefix_deferred",
@@ -305,6 +349,7 @@ def trial_order(trial):
 
 def arm_specs(args):
     prefix_tokens = int(args.prefix_tokens)
+    evict_policy = selected_evict_policy(args)
     return {
         "C1_base": {
             "prefix_tokens": prefix_tokens,
@@ -336,12 +381,14 @@ def arm_specs(args):
             "prefix_defer_ms": DEFER_MS,
             "prefix_defer_v2": True,
             "step_tokens": STEP_TOKENS,
-            "prefix_evict": "density",
+            "prefix_evict": evict_policy,
         },
     }
 
 
 def build_config(args, *, gpu=None, fingerprints=None):
+    evict_policy = selected_evict_policy(args)
+    evict_tag = EVICT_POLICY_TAGS.get(evict_policy, evict_policy.upper())
     orders = {
         str(trial): trial_order(trial)
         for trial in range(1, int(args.trials) + 1)
@@ -362,11 +409,18 @@ def build_config(args, *, gpu=None, fingerprints=None):
         "tpot_target_ms": float(args.tpot_target_ms),
         "step_tokens": STEP_TOKENS,
         "defer_ms": DEFER_MS,
+        "evict_policy": evict_policy,
+        "evict_policy_tag": evict_tag,
+        "evict_policy_label": EVICT_POLICY_LABELS.get(
+            evict_policy,
+            evict_policy,
+        ),
+        "fourth_arm_key": FOURTH_ARM_KEY,
         "order_seed": ORDER_SEED,
         "orders": orders,
         "arms": arm_specs(args),
-        "arm_labels": dict(ARM_LABELS),
-        "arm_descriptions": dict(ARM_DESCRIPTIONS),
+        "arm_labels": make_arm_labels(evict_policy),
+        "arm_descriptions": make_arm_descriptions(evict_policy),
         "workload": {
             "name": "ab_combined",
             "description": (
@@ -1978,10 +2032,22 @@ def render_report(summary):
     counter = summary.get("counterexamples") or {}
     entries = counter.get("entries") or []
     generation = summary.get("generation") or {}
+    arm_configs = config.get("arms") or {}
+    evict_policy = config.get("evict_policy")
+    if not evict_policy:
+        evict_policy = (
+            (arm_configs.get(FOURTH_ARM_KEY) or {}).get("prefix_evict")
+            or "density"
+        )
+    evict_tag = EVICT_POLICY_TAGS.get(evict_policy, evict_policy.upper())
+    evict_label = EVICT_POLICY_LABELS.get(evict_policy, evict_policy)
     lines = [
-        "# A+B+E2 全栈综合对照基准报告 / A+B+E2 Combined-Stack Benchmark Report",
+        f"# A+B+{evict_tag} 全栈综合对照基准报告 / "
+        f"A+B+{evict_tag} Combined-Stack Benchmark Report",
         "",
         f"生成时间 / Generated: {summary.get('generated_at')}",
+        f"第四组淘汰策略 / Fourth-arm eviction policy: "
+        f"**{evict_label}** (`{evict_policy}`, arm key `{FOURTH_ARM_KEY}`)",
         "",
         "本报告与 `summary.json` 不包含任何提示词原文或模型输出原文；"
         "只保留统计、长度、耗时、吞吐、复用/淘汰/等待计数、SSE 事件字段与 "
@@ -2005,16 +2071,17 @@ def render_report(summary):
         f"|轮数 trials|{config.get('trials')}|",
         f"|一次性长回答 max_tokens|{config.get('max_tokens')}|",
         f"|TPOT 达标阈值 T (ms)|{fmt(config.get('tpot_target_ms'), 3)}|",
+        f"|第四组淘汰策略 fourth-arm prefix_evict|"
+        f"{evict_policy} ({evict_label})|",
         f"|GPU|{gpu_name(config.get('gpu'))}|",
         "",
         "### 四组配置 / Arms",
         "",
         "|组 Arm|prefix_generated (A)|prefix_defer_ms|prefix_defer_v2 (B)|"
-        "step_tokens (B)|prefix_evict (E2)|说明 Description|",
+        f"step_tokens (B)|prefix_evict ({evict_tag})|说明 Description|",
         "|---|---:|---:|---|---:|---|---|",
     ]
-    arm_configs = config.get("arms") or {}
-    arm_labels = config.get("arm_labels") or ARM_LABELS
+    arm_labels = config.get("arm_labels") or make_arm_labels(evict_policy)
     for arm in ARMS:
         spec = arm_configs.get(arm) or {}
         lines.append(
@@ -2069,7 +2136,8 @@ def render_report(summary):
             f"{workload.get('oneshot_per_gap', 'n/a')} 条一次性长回答请求"
             f"（max_tokens={workload.get('oneshot_max_tokens', 'n/a')}），"
             "在紧预算 "
-            f"{config.get('prefix_tokens')} 下激发 Phase 3 密度淘汰保护高频会话。",
+            f"{config.get('prefix_tokens')} 下激发 Phase 3 "
+            f"{evict_label} 淘汰保护高频会话。",
             f"- 每次运行请求数：{workload.get('requests_per_run', 'n/a')}。",
             "",
             "## 1. 汇总指标 / Aggregate metrics",
@@ -2324,7 +2392,8 @@ def render_report(summary):
             f"--trials {config.get('trials')} "
             f"--prefix-tokens {config.get('prefix_tokens')} "
             f"--max-tokens {config.get('max_tokens')} "
-            f"--tpot-target-ms {config.get('tpot_target_ms')}",
+            f"--tpot-target-ms {config.get('tpot_target_ms')} "
+            f"--evict-policy {evict_policy}",
             "~~~",
             "",
             "- 绘图命令：",
@@ -2687,6 +2756,14 @@ def parse_args(argv=None):
         help="TPOT qualification threshold T in ms (default: 35.0)",
     )
     parser.add_argument(
+        "--evict-policy",
+        choices=EVICT_POLICY_CHOICES,
+        default="decay",
+        help="prefix eviction policy for the fourth arm "
+             "(key ABE_density kept for plot_ab_combined.py compatibility; "
+             "default: decay / E3)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -2716,7 +2793,8 @@ def run(args):
     print(
         f"[ab-combined] generating fixed histories: "
         f"sessions={HOT_SESSIONS} turns={SESSION_TURNS} "
-        f"prefix_tokens={args.prefix_tokens} max_tokens={args.max_tokens}",
+        f"prefix_tokens={args.prefix_tokens} max_tokens={args.max_tokens} "
+        f"evict_policy={selected_evict_policy(args)}",
         flush=True,
     )
     session_data, generation_rows = generate_histories(args)

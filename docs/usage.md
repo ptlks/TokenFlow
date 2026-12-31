@@ -142,18 +142,28 @@ TOKENFLOW_PREFIX_TOKENS=2048 bash tools/serve.sh 8097 fcfs
 |设置|含义|
 |---|---|
 |`TOKENFLOW_PREFIX_TOKENS`|所有空闲序列合计最多保留的位置数，0 关闭。开启时至少 32 且不超过 KV 总预算。默认按 64 对齐时，至少保留 64 才可能命中。|
-|`TOKENFLOW_PREFIX_EVICT`|可选 `lru`（默认）、`freq` 或 `density`。后两者要求 `TOKENFLOW_PREFIX_TOKENS` 大于 0。`/metrics` 的 `prefix_evict` 显示当前策略。|
+|`TOKENFLOW_PREFIX_EVICT`|可选 `lru`（默认）、`freq`、`density` 或 `decay`。非默认策略要求 `TOKENFLOW_PREFIX_TOKENS` 大于 0。`/metrics` 的 `prefix_evict` 显示当前策略。|
 |`TOKENFLOW_PREFIX_GENERATED`|Defaults to `0` (prompt only). Set to `1` to include answer tokens. Requires a positive `TOKENFLOW_PREFIX_TOKENS` when enabled.|
 |`TOKENFLOW_PREFIX_SLOTS`|可用于活跃请求或空闲前缀的序列总数，默认等于执行槽数，不能超过 `TOKENFLOW_ENGINE_SLOTS`。|
 |`TOKENFLOW_PREFIX_ALIGN`|默认 1，复用长度向下取整到 `TOKENFLOW_CHUNK_TOKENS` 指定的分块边界。仍需满足最少 32 个 token，例如分块为 31 时，从 62 个位置起可以命中。`0` 为[不对齐对照](../results/alignment/README.md)，可能改变输出。使用共享预算时单次处理量会变，对齐也不能保证批形状一致。|
 
-淘汰策略只在空闲前缀超出可用位置预算时生效，刚退役的前缀也参与淘汰。同批请求仍按总复用量最大化分配槽位。`freq` 和 `density` 统计最近 32 次带键访问，未命中也占一次，预览和无键请求不计入窗口。
+淘汰策略只在空闲前缀超出可用位置预算时生效。同批请求仍按总复用量最大化分配槽位。`freq`、`density` 和 `decay` 统计最近 32 次带键访问，未命中也占一次，预览和无键请求不计入窗口。
 
 - `lru` 优先淘汰最早退役的前缀。
 - `freq` 优先淘汰窗口内同键命中次数最少的前缀。
 - `density` 优先淘汰 `(1 + 窗口内同键累计复用块数) / 当前保留块数` 最小的前缀。每块包含 `prefix_alignment` 个位置。
+- `decay` 先淘汰陈旧层（`warm=false`），再淘汰活跃和试用层（`warm=true`）。同层内优先淘汰加权密度最低的前缀。密度公式沿用 `density`，从最新访问往前每 8 次为一组，同键复用块数的权重依次为 8、4、2、1，常数 1 不加权。
 
 同分时先淘汰最早退役的前缀，再选槽位编号最小者。
+
+每次需要淘汰时，`decay` 都会重新分层。满足以下任一条件的前缀进入 `warm` 层。
+
+- **活跃**。最近 8 次带键访问（含当前访问）中，同键至少实际复用过一次，前缀大小不限。
+- **试用**。对齐后的保留长度不超过当前可用预算的一半（`<= allowed / 2`），且属于最近 4 次成功保留前缀的退役（`clock - age < 4`）。可用预算 `allowed` 取前缀上限与当前空闲 KV 位置数的较小值。退役时未保留前缀不会推进这个计数。
+
+例如预算为 1024 时，首次出现的 768-token 前缀直接进入陈旧层。256-token 的一次性请求可以跨退役周期试用，但与近期命中的热点同层竞争时，仍可能因密度低而先被淘汰。
+
+热点切换有滞后。旧热点通常要沉寂约 8 次带键访问，且试用期已过，才会降入陈旧层。此前新热点可能连续未命中。若扫描期间热点也停访这么久，同样可能被淘汰。
 
 需要同时保留更多会话时，可以预留 8 个序列编号，同时执行的请求仍为 4 条。这个命令不会改变 8192 个位置的总预算。
 

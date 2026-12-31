@@ -79,6 +79,163 @@ static void check_hot_sessions(EvictPolicy policy,int budget) {
     check(stats.idle==(lose_long ? 0 : 768));
 }
 
+static void check_hotspot_shift(EvictPolicy policy) {
+    PoolTrace warm(policy,1024);
+    for (int round=0;round<4;++round)
+        for (auto key : {"A1","A2","A3"}) warm.turn(key,256,round ? 256 : 0);
+    const auto before=warm.pool.metrics();
+    check(before.reused==2304 && before.evictions==0 && before.idle==768);
+    constexpr std::array<std::string_view,3> group{"B1","B2","B3"};
+    const bool lru=policy==EvictPolicy::lru;
+    const bool decay=policy==EvictPolicy::decay;
+    const bool locked=!lru && !decay;
+    {
+        // Original B1/B2/B3 rotation. A1 and A2 go cold on visits 6 and 7,
+        // leaving all three B prefixes resident before visit 8.
+        auto t=warm;
+        const int misses=lru ? 3 : decay ? 7 : 24;
+        for (int i=0;i<24;++i) {
+            const int slot=t.turn(group[i%3],256,i<misses ? 0 : 256);
+            check(t.held[slot]==256);
+            if (decay && i==6)
+                for (auto key : group) check(t.pool.best_idle(t.input(key,256))==256);
+        }
+        const auto& stats=t.pool.metrics();
+        check(stats.reused==(lru ? 7680u : decay ? 6656u : 2304u));
+        check(stats.evictions==(lru ? 2u : decay ? 6u : 23u));
+        if (locked)
+            for (auto key : {"A1","A2","A3"}) check(t.pool.best_idle(t.input(key,256))==256);
+    }
+    for (int burst : {3,8}) {
+        // With three consecutive turns, B2 arrives while every A is still
+        // warm. With eight, the old hits have aged out before B2 arrives.
+        auto t=warm;
+        const bool delayed=decay && burst==3;
+        for (auto key : group) {
+            int first_kept=0;
+            if (locked && key!="B1") first_kept=burst;
+            if (delayed && key=="B2") first_kept=2;
+            for (int i=0;i<burst;++i) {
+                const int slot=t.turn(key,256,i>first_kept ? 256 : 0);
+                check(t.held[slot]==(i>=first_kept ? 256 : 0));
+            }
+        }
+        for (int round=burst;round<8;++round)
+            for (auto key : group) t.turn(key,256,(locked && key!="B1") ? 0 : 256);
+        const auto& stats=t.pool.metrics();
+        check(stats.reused==(locked ? 4096u : delayed ? 7168u : 7680u));
+        check(stats.evictions==(locked ? 16u : delayed ? 4u : 2u));
+    }
+}
+
+static void check_small_scan(EvictPolicy policy) {
+    PoolTrace t(policy,1024);
+    constexpr std::array<std::string_view,3> hot{"H1","H2","H3"};
+    for (int round=0;round<3;++round)
+        for (auto key : hot) t.turn(key,128,round ? 128 : 0);
+    const auto before=t.pool.metrics();
+    const bool lru=policy==EvictPolicy::lru;
+    // Five fresh scans between rounds keep each hot hit within eight
+    // keyed visits. The scans qualify for probation but have no hits.
+    for (int round=0;round<8;++round) {
+        for (int i=0;i<5;++i) {
+            t.turn("scan"+std::to_string(5*round+i),256,0);
+            if (!lru)
+                for (auto key : hot) check(t.pool.best_idle(t.input(key,128))==128);
+        }
+        for (auto key : hot) t.turn(key,128,lru ? 0 : 128);
+    }
+    const auto& stats=t.pool.metrics();
+    check(stats.reused-before.reused==(lru ? 0u : 3072u));
+    check(stats.evictions==(lru ? 62u : 38u));
+}
+
+static void check_decay_scores() {
+    // Against one fresh chunk, 2/4/8 older chunks win just before each
+    // halving and tie just after it. Equal retained sizes isolate the weights.
+    for (int boundary : {8,16,24}) {
+        for (int d : {boundary-1,boundary}) {
+            // The filler forces an eviction while far is still on probation.
+            // Zero-length gaps advance keyed history but not the retirement clock.
+            PoolTrace t(EvictPolicy::decay,1024);
+            const int reused=64<<(boundary/8);
+            t.turn("far",reused,0);
+            t.turn("filler",64,0);
+            const int far=t.turn("far",512,reused);
+            t.turn("filler",64,64);
+            for (int i=3;i<d;++i) t.turn("gap",0,0);
+            t.turn("recent",64,0);
+            const int recent=t.turn("recent",512,64);
+            check(t.held[far]==(d<boundary ? 512 : 0));
+            check(t.held[recent]==(d<boundary ? 0 : 512));
+        }
+    }
+    {
+        // Reinsert the far key after cancellation so its retirement is newer.
+        // Equal hits at d=24 and d=1 must favor the latter despite the ages.
+        PoolTrace t(EvictPolicy::decay,64);
+        t.turn("far",64,0);
+        const auto hit=t.pool.acquire(Request{t.input("far",64)},64,t)[0];
+        check(hit.reused==64);
+        t.pool.retire(hit.slot,{},64,t);
+        for (int i=0;i<21;++i) t.turn("gap",0,0);
+        t.turn("recent",64,0);
+        const int recent=t.turn("recent",64,64);
+        const int far=t.turn("far",64,0);
+        check(t.held[recent]==64 && t.held[far]==0);
+    }
+    // 9/18 ties 1/2, but 9/19 loses even though the long prefix is newer.
+    for (int chunks : {18,19}) {
+        PoolTrace t(EvictPolicy::decay,19*64);
+        const int s=t.turn("short",128,0);
+        t.turn("long",64,0);
+        const int l=t.turn("long",chunks*64,64);
+        check(t.held[s]==(chunks==18 ? 0 : 128));
+        check(t.held[l]==(chunks==18 ? 18*64 : 0));
+    }
+}
+
+static void check_decay_probation() {
+    // A high score cannot save a stale prefix once both clocks expire.
+    for (int distance : {7,8}) for (int age : {3,4}) {
+        PoolTrace t(EvictPolicy::decay,512);
+        t.turn("old",128,0);
+        const int old=t.turn("old",128,128);
+        for (int i=age;i<distance;++i) t.turn("gap",0,0);
+        t.turn("small",128,0);
+        if (age==4) t.turn("small",128,128);
+        t.turn("tiny",64,0);
+        const int scan=t.turn("scan",256,0);
+        const bool warm=distance<8 || age<4;
+        check(t.held[old]==(warm ? 128 : 0));
+        check(t.held[scan]==(warm ? 0 : 256));
+    }
+    for (int free : {512,511}) {
+        PoolTrace t(EvictPolicy::decay,1024);
+        for (auto key : {"A","B","C","D"}) {
+            t.turn(key,128,0);
+            t.turn(key,128,128);
+        }
+        for (int i=0;i<8;++i) t.turn("gap",0,0);
+        const Request req{t.input("new",256)};
+        const int slot=t.pool.acquire(req,1024,t)[0].slot;
+        t.held[slot]=257;
+        // At half the current budget, the new prefix outlasts stale A and B.
+        // With one less free token it is cold and loses on density.
+        t.pool.retire(slot,req[0],free,t);
+        t.check_idle(free);
+        check(t.pool.metrics().evictions==2 && t.held[slot]==(free==512 ? 256 : 0));
+    }
+    // A budget cut can evict even the only idle prefix.
+    PoolTrace t(EvictPolicy::decay,512);
+    const int only=t.turn("only",256,0);
+    const auto grant=t.pool.acquire(Request{},0,t)[0];
+    check(t.held[only]==0 && t.pool.metrics().evictions==1);
+    t.check_idle(0);
+    t.pool.retire(grant.slot,{},0,t);
+    t.check_idle(0);
+}
+
 static void check_window(EvictPolicy policy) {
     PoolTrace t(policy,128);
     const int old=t.turn("old",128,0);
@@ -107,11 +264,14 @@ static void check_window(EvictPolicy policy) {
 static void check_eviction_policies() {
     for (const auto& [name,policy] : {std::pair{"lru",EvictPolicy::lru},
                                      std::pair{"freq",EvictPolicy::freq},
-                                     std::pair{"density",EvictPolicy::density}}) {
+                                     std::pair{"density",EvictPolicy::density},
+                                     std::pair{"decay",EvictPolicy::decay}}) {
         check(flow::parse_evict_policy(name)==policy);
         check(std::string_view(flow::evict_policy_name(policy))==name);
         check_hot_sessions(policy,1024);
         check_hot_sessions(policy,2048);
+        check_hotspot_shift(policy);
+        check_small_scan(policy);
 
         // Equal scores, reverse slot order. A shrinking budget evicts C then B.
         PoolTrace t(policy,384);
@@ -127,15 +287,18 @@ static void check_eviction_policies() {
         t.pool.retire(grant.slot,{},128,t);
         t.check_idle(128);
     }
-    for (auto name : {"","LRU","frequency","density ","other"}) {
+    for (auto name : {"","LRU","frequency","density ","decay ","other"}) {
         try {
             flow::parse_evict_policy(name);
             check(false);
         } catch (const std::invalid_argument&) {}
     }
-    for (auto policy : {EvictPolicy::freq,EvictPolicy::density}) {
+    check_decay_scores();
+    check_decay_probation();
+    for (auto policy : {EvictPolicy::freq,EvictPolicy::density,EvictPolicy::decay})
         check_window(policy);
 
+    for (auto policy : {EvictPolicy::freq,EvictPolicy::density}) {
         // L has more hits, but after growth its density is 3/7 versus S's 1/2.
         PoolTrace growth(policy,448);
         const int s=growth.turn("S",128,0);
@@ -178,12 +341,15 @@ static void check_eviction_policies() {
         const int s=t.turn("short",128,0);
         check(t.held[l]==768 && t.held[s]==0);
     }
-    {
-        // (65536+1)*65536 wraps to 65536 in 32 bits, falsely tying the scores.
+    for (auto policy : {EvictPolicy::density,EvictPolicy::decay}) {
+        // (weight*65536+1)*65536 wraps to 65536 in 32 bits, falsely tying the scores.
         constexpr int n=2*65536;
-        PoolTrace t(EvictPolicy::density,n,2);
+        PoolTrace t(policy,n,2);
         const int hot=t.turn("hot",n,0);
         t.turn("hot",n,n);
+        // Keep both entries in the cold tier so decay also compares products.
+        if (policy==EvictPolicy::decay)
+            for (int i=0;i<8;++i) t.turn("gap",0,0);
         const int cold=t.turn("cold",n,0);
         check(t.held[hot]==n && t.held[cold]==0);
     }
