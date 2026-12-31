@@ -417,6 +417,8 @@ def readme(stats,paired,defer_ms):
     arms=("open","serial",f"defer{defer_ms}")
     by_stat={(s["trial"],s["scope"],s["arm"]):s for s in stats}
     lines=["# 有界前缀等待三组配对报告","",
+           "[逐条交互对照](index.html) · [配对数据](paired.csv) · "
+           "[统计汇总](summary.csv) · [运行条件](conditions.csv)","",
            f"三组分别为按计划发送（`open`）、等同一会话上一条收完再发（`serial`），"
            f"以及按计划发送并开启服务端 `TOKENFLOW_PREFIX_DEFER_MS={defer_ms}`"
            f"（`defer{defer_ms}`）。","",
@@ -466,6 +468,38 @@ def readme(stats,paired,defer_ms):
     return "\n".join(lines)
 
 
+def page_data(rows,paired,defer_ms):
+    arms=("open","serial",f"defer{defer_ms}")
+    by_key={(r["trial"],r["arm"],r["index"]):r for r in rows}
+    requests=[]
+    for pair in paired:
+        record={k:pair[k] for k in ("trial","index","session","turns","group","planned_ms","prompt")}
+        for arm in arms:
+            row=by_key[(pair["trial"],arm,pair["index"])]
+            record[arm]=dict(
+                planned_ttft_ms=round(row["planned_ttft_ms"],3),
+                tpot_ms=round(row["tpot_ms"],3),
+                reused=row["reused"],
+                held_ms=round(row["held_ms"],3),
+                defer_reason=row["defer_reason"],
+                defer_ms=round(row["defer_ms"],3),
+                overrun_ms=round(row["overrun_ms"],3),
+                parent_hit=row["parent_hit"],
+                remaining_ms=None if row["remaining_ms"] is None else round(row["remaining_ms"],3),
+                saving_ms=None if row["saving_ms"] is None else round(row["saving_ms"],3))
+        requests.append(record)
+    return dict(defer_ms=defer_ms,defer_arm=f"defer{defer_ms}",arms=list(arms),
+                targets=dict(ttft_ms=TARGET_TTFT,tpot_ms=TARGET_TPOT),requests=requests)
+
+
+def render_page(rows,paired,defer_ms,out):
+    template=Path(__file__).with_name("prefix_defer.html").read_text(encoding="utf8")
+    payload=page_data(rows,paired,defer_ms)
+    page=template.replace("/*DATA*/",json.dumps(payload,ensure_ascii=False,
+                                                allow_nan=False,separators=(",",":")))
+    (out/"index.html").write_text(page,encoding="utf8",newline="\n")
+
+
 def render(data,out,*,defer_ms=None):
     rows,conditions,paired=data
     if defer_ms is None:
@@ -480,6 +514,7 @@ def render(data,out,*,defer_ms=None):
     write_csv(out/"paired.csv",paired)
     write_csv(out/"conditions.csv",conditions)
     (out/"README.md").write_text(readme(stats,paired,defer_ms),encoding="utf8",newline="\n")
+    render_page(rows,paired,defer_ms,out)
     return stats
 
 

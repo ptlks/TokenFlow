@@ -1,4 +1,4 @@
-"""Offline checks for the paired prefix-defer plan, report validation and README."""
+"""Offline checks for the paired prefix-defer plan, report validation, README and HTML."""
 from copy import deepcopy
 import csv
 import hashlib
@@ -368,6 +368,9 @@ class PrefixDefer(unittest.TestCase):
 
             # README tables, breakdown and explicit counterexample.
             text=(out/"README.md").read_text(encoding="utf8")
+            for link in ("[逐条交互对照](index.html)","[配对数据](paired.csv)",
+                         "[统计汇总](summary.csv)","[运行条件](conditions.csv)"):
+                self.assertIn(link,text)
             for trial in (1,2,3,4,"all"):
                 trials=(1,2,3,4) if trial=="all" else (trial,)
                 values=[]
@@ -402,6 +405,45 @@ class PrefixDefer(unittest.TestCase):
             self.assertIn(f"慢 {worst['open'][0]:.1f} ms",text)
             self.assertIn(f"慢 {worst['serial'][0]:.1f} ms",text)
             self.assertIn("planned_ttft_ms = lag_ms + ttft_ms",text)
+
+            # Interactive HTML dashboard embeds valid JSON for all three arms.
+            page=(out/"index.html").read_text(encoding="utf8")
+            self.assertNotIn("/*DATA*/",page)
+            self.assertIn("const data=",page)
+            raw=page.split("const data=",1)[1].split(";\n",1)[0]
+            payload=json.loads(raw)
+            self.assertEqual(payload["defer_ms"],DEFER_MS)
+            self.assertEqual(payload["defer_arm"],f"defer{DEFER_MS}")
+            self.assertEqual(payload["arms"],list(ARMS))
+            self.assertEqual(payload["targets"],{"ttft_ms":500,"tpot_ms":25})
+            self.assertEqual(len(payload["requests"]),192)
+            for arm in ARMS:
+                self.assertIn(arm,page)
+                self.assertIn(f'"{arm}"',raw)
+            self.assertNotIn("http://",page)
+            self.assertNotIn("https://",page)
+            by_key={(int(r["trial"]),int(r["index"])):r for r in payload["requests"]}
+            self.assertEqual(set(by_key),{(int(p["trial"]),int(p["index"])) for p in paired})
+            for pair in paired:
+                record=by_key[(int(pair["trial"]),int(pair["index"]))]
+                for arm in ARMS:
+                    prefix="defer" if arm==f"defer{DEFER_MS}" else arm
+                    values=record[arm]
+                    for field in ("planned_ttft_ms","tpot_ms","reused","held_ms",
+                                  "defer_reason","defer_ms","overrun_ms","parent_hit"):
+                        self.assertIn(field,values)
+                    self.assertAlmostEqual(values["planned_ttft_ms"],
+                                           float(pair[f"{prefix}_planned_ttft_ms"]))
+                    self.assertEqual(values["reused"],int(pair[f"{prefix}_reused"]))
+                    self.assertTrue(math.isfinite(values["tpot_ms"]))
+                self.assertAlmostEqual(record["serial"]["held_ms"],float(pair["held_ms"]))
+                self.assertEqual(record["defer300"]["defer_reason"],pair["defer_reason"])
+                self.assertAlmostEqual(record["defer300"]["defer_ms"],float(pair["defer_ms"]))
+                self.assertAlmostEqual(record["defer300"]["overrun_ms"],
+                                       float(pair["overrun_ms"]))
+                self.assertEqual(record["defer300"]["parent_hit"],int(pair["parent_hit"]))
+            self.assertIn('type="range"',page)
+            self.assertIn("CSV index=",page)
 
     def check_rejected(self,records,pattern):
         with TemporaryDirectory() as tmp:

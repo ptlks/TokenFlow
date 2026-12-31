@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenFlow · 有界前缀等待三组对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f8f7;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:#15323c;font-variant-numeric:tabular-nums}
+main{max-width:1080px;margin:auto;padding:24px 24px 44px}
+header,nav,.line,footer,.legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{font-weight:650;font-size:14px;color:#09675b;border-bottom:1px solid #c7dad6;padding-bottom:12px}
+h1{font-size:clamp(24px,3.6vw,34px);line-height:1.4;margin:23px 0 9px}
+h2{font-size:18px;margin:0}p{margin:0}p,small,footer,th{color:#49636e}
+nav,.legend{justify-content:flex-start;margin:16px 0;gap:20px}
+select,button{border:1px solid #b7cdca;color:inherit;background:white;border-radius:6px;cursor:pointer;font:inherit;padding:5px 9px}
+button.link{border:0;background:transparent;color:#09695e;padding:2px 0;text-align:left;text-decoration:underline;text-underline-offset:2px}
+button.chip{border-color:#b7cdca;border-radius:999px;font-size:13px;padding:4px 10px;background:#f7fbfa}
+label{font-weight:600}section{background:white;border:1px solid #d5e2df;border-radius:11px;margin:16px 0;padding:20px}
+small,footer,.legend{font-size:13px}
+.muted{color:#6b8089;font-weight:400}
+.targets{display:grid;grid-template-columns:1fr 1fr;gap:18px 28px}
+.slider label{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:2px}
+.slider output{font-weight:700;color:#09695e}
+input[type=range]{width:100%;accent-color:#08796a}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:14px 0}
+.card{border:1px solid #d5e2df;border-radius:9px;padding:14px 15px;background:#fbfdfc}
+.card h3{margin:0 0 6px;font-size:15px}
+.card .big{font-size:26px;font-weight:700;color:#15323c;line-height:1.25}
+.card .kv{display:flex;justify-content:space-between;gap:8px;font-size:13px;color:#49636e;margin-top:5px}
+.card .kv b{color:#15323c}
+.dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:baseline}
+#note{background:#eef6f4;padding:10px 14px;border-radius:6px;margin:10px 0 0;color:#1b504e}
+#scopeInfo{font-size:13px;font-weight:400}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.scroll.tall{max-height:390px;overflow-y:auto;border:1px solid #e3eceb;border-radius:7px}
+table{width:100%;border-collapse:collapse;margin:10px 0;font-size:14px}
+th,td{border-bottom:1px solid #e3eceb;padding:7px 6px;text-align:right;white-space:nowrap}
+th{font-weight:500;background:#fbfdfc}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+.scroll.tall th{position:sticky;top:0;z-index:1}
+td small{display:block;color:#6b8089;font-size:11px}
+td.best b{color:#087165}
+tr.focus{background:#e9f6f2}
+tr.loss-row{box-shadow:inset 3px 0 0 #c77a6d}
+.gain{color:#087165;font-weight:650}.loss{color:#9c433c;font-weight:650}
+.badge{display:inline-block;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:650;margin:2px 4px 2px 0}
+.badge.loss{background:#f9eae7;color:#9c433c;border:1px solid #e7c4bc}
+.badge.gain{background:#e6f4ef;color:#087165;border:1px solid #b9ddd2}
+.bars{margin:12px 0 4px;display:grid;gap:7px}
+.bar-row{display:grid;grid-template-columns:58px minmax(0,1fr) 86px;align-items:center;gap:10px}
+.bar-label{font-weight:650;font-size:13px}
+.track{background:#eef3f2;border-radius:4px;height:22px;overflow:hidden}
+.track i{display:block;height:100%;border-radius:4px}
+.bar-val{text-align:right;font-size:13px;color:#15323c}
+#picked{font-weight:650;color:#15323c;margin:8px 0 2px}
+#flags{margin:4px 0 0;min-height:22px}
+.detail th[scope=row]{text-align:left;font-weight:600;color:#334f5a;background:white}
+.detail td{font-weight:600}
+footer{border-top:1px solid #d5e2df;padding-top:14px;margin-top:18px}
+a{color:#09695e}
+@media(max-width:720px){
+ main{padding:14px 9px}section{padding:14px 11px}
+ .targets{grid-template-columns:1fr;gap:12px}
+ .cards{grid-template-columns:1fr}
+ nav,.legend{gap:10px}
+ label,select,button{font-size:13px}
+ th,td{font-size:12px;padding:6px 4px}
+ .bar-row{grid-template-columns:50px minmax(0,1fr) 76px}
+ h2{font-size:16px}
+}
+</style>
+</head>
+<body><main>
+<header>TokenFlow　/　有界前缀等待<button id="reset">恢复初始值</button></header>
+<h1>等一小段前缀，三组追问谁先出首字？</h1>
+<p>同一批 OASST1 请求在三组下各跑一遍：按计划发送（<b>open</b>）、等同一会话上一条回答收完再发（<b>serial</b>），以及按计划发送并开启服务端有界前缀等待（<b>defer</b>）。三组均从原计划时刻计到首字，包含发送前的等待与客户端偏移。</p>
+<nav>
+<label>轮次<select id="trial"><option value="all">全部 1–4 轮</option></select></label>
+<label>范围<select id="scope"><option value="followup">仅追问</option><option value="initial">仅首轮</option><option value="all">全部</option></select></label>
+</nav>
+<section class="targets" aria-label="达标目标">
+<div class="slider">
+<label for="ttft">首字目标（从计划时刻）<output id="ttftVal" for="ttft">500 ms</output></label>
+<input type="range" id="ttft" min="100" max="1500" step="10" value="500">
+</div>
+<div class="slider">
+<label for="tpot">TPOT 目标<output id="tpotVal" for="tpot">25 ms</output></label>
+<input type="range" id="tpot" min="5" max="60" step="1" value="25">
+</div>
+</section>
+<section>
+<div class="line"><h2>当前筛选下的三组汇总</h2><span id="scopeInfo" class="muted"></span></div>
+<div id="cards" class="cards"></div>
+<p id="note" aria-live="polite"></p>
+<small>时间均为 ms。首字延迟从同一计划时刻起算（<code>planned_ttft_ms = lag_ms + ttft_ms</code>）。拖动滑块会即时重算三组在当前范围下的达标数；追问 P95 只取该轮/全部轮次的追问（turns=5，按计划顺序取 P95）。</small>
+</section>
+<section>
+<h2>每轮三组对比（追问首字 P95 与当前达标数）</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>轮次</th><th>open</th><th>serial</th><th>defer</th></tr></thead>
+<tbody id="rounds"></tbody>
+</table>
+</div>
+<small>每格上方为该轮追问从计划时刻计的首字 P95（毫秒），下方为当前范围与当前目标下的达标数。绿色字为该行 P95 最低组。点击轮次可切换到该轮。</small>
+</section>
+<section id="detailSection">
+<div class="line"><h2>对照同一条请求</h2><div id="quick" class="line" style="justify-content:flex-start;gap:6px;margin:0"></div></div>
+<p id="picked"></p>
+<div id="bars" class="bars" aria-label="三组首字延迟对比"></div>
+<div class="scroll">
+<table class="detail">
+<thead><tr><th>字段</th><th>open</th><th>serial</th><th>defer</th></tr></thead>
+<tbody id="detail"></tbody>
+</table>
+</div>
+<p id="flags" aria-live="polite"></p>
+<small>请求从 1 开始编号，同时标出 <code>paired.csv</code> 的 CSV 0 基 index。差值定义为“基准首字延迟 − 该组首字延迟”：正数表示该组更早看到首字（提前），负数表示更晚（推迟）。<code>defer_reason</code> 仅服务端 defer 组产生，其余两组显示 —。</small>
+</section>
+<section>
+<div class="line"><h2>全部可点请求</h2><label>排序<select id="sort">
+<option value="order">按轮次与 CSV index</option>
+<option value="slow-open">defer 相对 open 最慢</option>
+<option value="slow-serial">defer 相对 serial 最慢</option>
+<option value="fast-open">defer 相对 open 提前最多</option>
+</select></label></div>
+<div class="scroll tall">
+<table>
+<thead><tr><th>请求（1 起 · CSV index）</th><th>轮次</th><th>类型</th><th>open</th><th>serial</th><th>defer</th><th>相对 open</th><th>相对 serial</th><th>defer_reason</th></tr></thead>
+<tbody id="requests"></tbody>
+</table>
+</div>
+<small>点击任意一行在上方查看三组的 <code>planned_ttft_ms</code>、<code>reused</code>、<code>held_ms</code>、<code>defer_reason</code>、<code>defer_ms</code>、<code>overrun_ms</code>、<code>parent_hit</code> 及相对 open / serial 的差值。相对 open / serial 列按 defer 组计算，正数表示 defer 更早，负数表示 defer 更慢（红色）。</small>
+</section>
+<section>
+<h2>反例：defer 慢于 open 或 serial</h2>
+<p id="lossNote" aria-live="polite"></p>
+<div class="scroll tall">
+<table>
+<thead><tr><th>请求（1 起 · CSV index）</th><th>轮次</th><th>类型</th><th>defer</th><th>open</th><th>serial</th><th>慢于 open</th><th>慢于 serial</th><th>defer_reason</th></tr></thead>
+<tbody id="losses"></tbody>
+</table>
+</div>
+<small>完整列出当前筛选下所有 defer 首字晚于 open 或 serial 的样本，按最大落后量降序，不隐藏负向样本。点击编号可回到上方逐字段对照。</small>
+</section>
+<footer>OASST1 · 576 条请求 · 三组配对 <span><a href="index.html">逐条交互对照</a>　<a href="paired.csv">配对数据</a>　<a href="summary.csv">统计汇总</a>　<a href="conditions.csv">运行条件</a>　<a href="README.md">报告说明</a></span></footer>
+</main>
+<script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id);
+const arms=data.arms, deferArm=data.defer_arm||arms[2];
+const armNames={open:"open",serial:"serial",[deferArm]:"defer"};
+const armColors={open:"#c9861a",serial:"#08796a",[deferArm]:"#2d5baf"};
+const trials=[...new Set(data.requests.map(r=>r.trial))].sort((a,b)=>a-b);
+const keyOf=r=>r.trial+"-"+r.index;
+const fmt=(x,d=1)=>Number.isFinite(x)?x.toFixed(d):"—";
+const fmtInt=x=>Number.isFinite(x)?String(x):"—";
+const p95=values=>{
+ if(!values.length)return null;
+ const xs=[...values].sort((a,b)=>a-b);
+ return xs[Math.max(1,Math.ceil(xs.length*0.95))-1];
+};
+const matchScope=(r,scope)=>scope==="all"||(scope==="followup"?r.turns===5:r.turns===3);
+const armName=a=>armNames[a]||a;
+const armColor=a=>armColors[a]||"#49636e";
+let group=[],selectedKey=null;
+for(const t of trials)$("trial").add(new Option("第 "+t+" 轮",t));
+function targets(){return {ttft:+$("ttft").value,tpot:+$("tpot").value};}
+function isMet(row,arm,t){return row[arm].planned_ttft_ms<=t.ttft&&row[arm].tpot_ms<=t.tpot;}
+function updateTargetLabels(){
+ const t=targets();
+ $("ttftVal").textContent=t.ttft+" ms";
+ $("tpotVal").textContent=t.tpot+" ms";
+}
+function selectedRow(){
+ return data.requests.find(r=>keyOf(r)===selectedKey)||null;
+}
+function scopeLabel(){
+ const s=$("scope").value;
+ return s==="followup"?"仅追问":s==="initial"?"仅首轮":"全部";
+}
+function renderCards(){
+ const t=targets(),tr=$("trial").value;
+ const follow=data.requests.filter(r=>(tr==="all"||r.trial===+tr)&&r.turns===5);
+ $("cards").innerHTML=arms.map(a=>{
+  const met=group.filter(r=>isMet(r,a,t)).length;
+  const p=p95(group.map(r=>r[a].planned_ttft_ms));
+  const fp=p95(follow.map(r=>r[a].planned_ttft_ms));
+  const hits=group.filter(r=>r[a].reused>0).length;
+  return '<div class="card"><h3><i class="dot" style="background:'+armColor(a)+'"></i>'+armName(a)+
+   (a===deferArm?' <span class="muted">('+a+')</span>':'')+'</h3>'+
+   '<div class="big">'+met+' / '+group.length+'</div>'+
+   '<div class="kv"><span>当前范围达标数（首字 + TPOT）</span></div>'+
+   '<div class="kv"><span>首字 P95（'+scopeLabel()+'）</span><b>'+fmt(p)+' ms</b></div>'+
+   '<div class="kv"><span>追问首字 P95</span><b>'+fmt(fp)+' ms</b></div>'+
+   '<div class="kv"><span>命中 reused&gt;0</span><b>'+hits+' / '+group.length+'</b></div></div>';
+ }).join("");
+ const slowerOpen=group.filter(r=>r[deferArm].planned_ttft_ms>r.open.planned_ttft_ms).length;
+ const slowerSerial=group.filter(r=>r[deferArm].planned_ttft_ms>r.serial.planned_ttft_ms).length;
+ $("scopeInfo").textContent=($("trial").value==="all"?"全部 "+trials.length+" 轮":"第 "+$("trial").value+" 轮")+
+  " · "+scopeLabel()+" · 共 "+group.length+" 条";
+ $("note").textContent="当前目标：首字 ≤ "+t.ttft+" ms 且 TPOT ≤ "+t.tpot+
+  " ms。当前筛选下 defer 慢于 open 的样本 "+slowerOpen+" 条，慢于 serial 的样本 "+slowerSerial+" 条。";
+}
+function renderRounds(){
+ const t=targets(),scope=$("scope").value,tr=$("trial").value;
+ const rows=[...trials,"all"];
+ $("rounds").innerHTML=rows.map(trial=>{
+  const chosen=trial==="all"?trials:[trial];
+  const follow=data.requests.filter(r=>chosen.includes(r.trial)&&r.turns===5);
+  const scoped=data.requests.filter(r=>chosen.includes(r.trial)&&matchScope(r,scope));
+  const vals=arms.map(a=>p95(follow.map(r=>r[a].planned_ttft_ms)));
+  const best=Math.min(...vals.filter(v=>v!==null));
+  const cells=arms.map((a,i)=>{
+   const met=scoped.filter(r=>isMet(r,a,t)).length;
+   return '<td class="'+(vals[i]!==null&&Math.abs(vals[i]-best)<1e-9?"best":"")+'"><b>'+fmt(vals[i])+' ms</b><small>达标 '+met+' / '+scoped.length+'</small></td>';
+  }).join("");
+  const active=trial==="all"?tr==="all":String(trial)===tr;
+  return '<tr class="'+(active?"focus":"")+'"><td><button class="link" data-trial="'+trial+'">'+(trial==="all"?"全部":trial+" 轮")+'</button></td>'+cells+'</tr>';
+ }).join("");
+}
+function renderBars(row){
+ const max=Math.max(1,...arms.map(a=>row[a].planned_ttft_ms));
+ $("bars").innerHTML=arms.map(a=>{
+  const v=row[a].planned_ttft_ms,w=Math.max(1,100*v/max);
+  return '<div class="bar-row"><span class="bar-label">'+armName(a)+'</span>'+
+   '<div class="track"><i style="width:'+w+'%;background:'+armColor(a)+'"></i></div>'+
+   '<span class="bar-val">'+fmt(v)+' ms</span></div>';
+ }).join("");
+}
+function deltaCell(v){
+ if(!Number.isFinite(v))return "—";
+ if(Math.abs(v)<0.0005)return '<span class="muted">0.0</span>';
+ return '<span class="'+(v>0?"gain":"loss")+'">'+(v>0?"+":"")+fmt(v)+'</span>';
+}
+function renderDetail(){
+ const row=selectedRow();
+ if(!row){
+  $("picked").textContent="请选择一条请求。";
+  $("bars").innerHTML="";
+  $("detail").innerHTML="";
+  $("flags").innerHTML="";
+  return;
+ }
+ $("picked").textContent="第 "+row.trial+" 轮 · 第 "+(row.index+1)+" 条（CSV index="+row.index+
+  "）· "+(row.turns===5?"追问":"首轮")+" · session="+row.session+" · group="+row.group+
+  " · planned_ms="+fmt(row.planned_ms)+" · prompt="+row.prompt+" token";
+ renderBars(row);
+ const t=targets();
+ const lines=[
+  ["planned_ttft_ms（从计划算首字）",a=>fmt(row[a].planned_ttft_ms)+" ms"],
+  ["tpot_ms",a=>fmt(row[a].tpot_ms)+" ms"],
+  ["reused（复用前缀 token）",a=>fmtInt(row[a].reused)],
+  ["held_ms（等待上一条回答）",a=>fmt(row[a].held_ms)+" ms"],
+  ["defer_reason",a=>row[a].defer_reason===null?"—":row[a].defer_reason],
+  ["defer_ms",a=>fmt(row[a].defer_ms)+" ms"],
+  ["overrun_ms",a=>fmt(row[a].overrun_ms)+" ms"],
+  ["parent_hit",a=>row[a].parent_hit?"1（命中）":"0"],
+  ["当前目标达标",a=>isMet(row,a,t)?"是":"否"],
+  ["Δ 相对 open（正=更早）",a=>deltaCell(row.open.planned_ttft_ms-row[a].planned_ttft_ms)],
+  ["Δ 相对 serial（正=更早）",a=>deltaCell(row.serial.planned_ttft_ms-row[a].planned_ttft_ms)]
+ ];
+ $("detail").innerHTML=lines.map(([name,fn])=>"<tr><th scope=\"row\">"+name+"</th>"+
+  arms.map(a=>"<td>"+fn(a)+"</td>").join("")+"</tr>").join("");
+ const d=row[deferArm],parts=[];
+ const slowOpen=d.planned_ttft_ms-row.open.planned_ttft_ms;
+ const slowSerial=d.planned_ttft_ms-row.serial.planned_ttft_ms;
+ if(slowOpen>0)parts.push('<span class="badge loss">defer 慢于 open '+fmt(slowOpen)+' ms</span>');
+ else parts.push('<span class="badge gain">defer 不慢于 open（提前 '+fmt(-slowOpen)+' ms）</span>');
+ if(slowSerial>0)parts.push('<span class="badge loss">defer 慢于 serial '+fmt(slowSerial)+' ms</span>');
+ else parts.push('<span class="badge gain">defer 不慢于 serial（提前 '+fmt(-slowSerial)+' ms）</span>');
+ if(d.defer_reason&&d.defer_reason!=="none")parts.push('<span class="badge">defer_reason='+d.defer_reason+'</span>');
+ if(d.parent_hit)parts.push('<span class="badge gain">parent_hit 命中</span>');
+ $("flags").innerHTML=parts.join("");
+}
+function sortedRequests(rows){
+ const mode=$("sort").value,deferGap=r=>r[deferArm].planned_ttft_ms-r.open.planned_ttft_ms;
+ const serialGap=r=>r[deferArm].planned_ttft_ms-r.serial.planned_ttft_ms;
+ const copy=[...rows];
+ if(mode==="slow-open")copy.sort((a,b)=>deferGap(b)-deferGap(a)||a.trial-b.trial||a.index-b.index);
+ else if(mode==="slow-serial")copy.sort((a,b)=>serialGap(b)-serialGap(a)||a.trial-b.trial||a.index-b.index);
+ else if(mode==="fast-open")copy.sort((a,b)=>deferGap(a)-deferGap(b)||a.trial-b.trial||a.index-b.index);
+ else copy.sort((a,b)=>a.trial-b.trial||a.index-b.index);
+ return copy;
+}
+function requestButton(r){
+ return '<button class="link" data-key="'+keyOf(r)+'">'+(r.index+1)+'</button><small>CSV index='+r.index+'</small>';
+}
+function renderRequests(){
+ $("requests").innerHTML=sortedRequests(group).map(r=>{
+  const d=r[deferArm];
+  const advOpen=r.open.planned_ttft_ms-d.planned_ttft_ms;
+  const advSerial=r.serial.planned_ttft_ms-d.planned_ttft_ms;
+  const loss=advOpen<0||advSerial<0;
+  const cell=v=>'<span class="'+(v>0?"gain":v<0?"loss":"muted")+'">'+(v>0?"+":"")+fmt(v)+'</span>';
+  return '<tr class="'+(keyOf(r)===selectedKey?"focus ":"")+(loss?"loss-row":"")+'"><td>'+requestButton(r)+
+   '</td><td>'+r.trial+'</td><td>'+(r.turns===5?"追问":"首轮")+'</td><td>'+fmt(r.open.planned_ttft_ms)+
+   '</td><td>'+fmt(r.serial.planned_ttft_ms)+'</td><td>'+fmt(d.planned_ttft_ms)+
+   '</td><td>'+cell(advOpen)+'</td><td>'+cell(advSerial)+'</td><td>'+(d.defer_reason===null?"—":d.defer_reason)+'</td></tr>';
+ }).join("");
+}
+function renderLosses(){
+ const rows=group.map(r=>{
+  const de=r[deferArm].planned_ttft_ms;
+  return {r,gapOpen:de-r.open.planned_ttft_ms,gapSerial:de-r.serial.planned_ttft_ms};
+ }).filter(x=>x.gapOpen>0||x.gapSerial>0)
+ .sort((a,b)=>Math.max(b.gapOpen,b.gapSerial)-Math.max(a.gapOpen,a.gapSerial)||a.r.trial-b.r.trial||a.r.index-b.r.index);
+ const countOpen=rows.filter(x=>x.gapOpen>0).length,countSerial=rows.filter(x=>x.gapSerial>0).length;
+ const maxOpen=Math.max(0,...rows.map(x=>x.gapOpen)),maxSerial=Math.max(0,...rows.map(x=>x.gapSerial));
+ $("lossNote").textContent="当前筛选共 "+group.length+" 条，其中 defer 慢于 open "+countOpen+
+  " 条、慢于 serial "+countSerial+" 条。以下列出全部负向样本（按最大落后量降序），不隐藏。";
+ if(!rows.length){
+  $("losses").innerHTML='<tr><td colspan="9">当前筛选下没有 defer 慢于 open 或 serial 的样本。</td></tr>';
+  return;
+ }
+ $("losses").innerHTML=rows.map(({r,gapOpen,gapSerial})=>{
+  const worst=(gapOpen>0&&Math.abs(gapOpen-maxOpen)<1e-6)||(gapSerial>0&&Math.abs(gapSerial-maxSerial)<1e-6);
+  const mark=v=>v>0?'<span class="loss">+'+fmt(v)+' ms</span>':'<span class="muted">—</span>';
+  return '<tr class="'+(keyOf(r)===selectedKey?"focus ":"")+'"><td>'+requestButton(r)+
+   (worst?' <span class="badge loss">最差反例</span>':'')+'</td><td>'+r.trial+
+   '</td><td>'+(r.turns===5?"追问":"首轮")+'</td><td>'+fmt(r[deferArm].planned_ttft_ms)+
+   '</td><td>'+fmt(r.open.planned_ttft_ms)+'</td><td>'+fmt(r.serial.planned_ttft_ms)+
+   '</td><td>'+mark(gapOpen)+'</td><td>'+mark(gapSerial)+'</td><td>'+
+   (r[deferArm].defer_reason===null?"—":r[deferArm].defer_reason)+'</td></tr>';
+ }).join("");
+}
+function renderQuick(){
+ const follow=data.requests.filter(r=>r.turns===5);
+ const items=[];
+ for(const idx of [35,34,21]){
+  const row=follow.find(r=>r.trial===4&&r.index===idx);
+  if(row)items.push({key:keyOf(row),label:"第4轮 第"+(idx+1)+"条 index="+idx});
+ }
+ if(follow.length){
+  const worst=[...follow].sort((a,b)=>{
+   const ga=Math.min(a[deferArm].planned_ttft_ms-a.open.planned_ttft_ms,
+                     a[deferArm].planned_ttft_ms-a.serial.planned_ttft_ms);
+   const gb=Math.min(b[deferArm].planned_ttft_ms-b.open.planned_ttft_ms,
+                     b[deferArm].planned_ttft_ms-b.serial.planned_ttft_ms);
+   return gb-ga;
+  })[0];
+  if(worst)items.push({key:keyOf(worst),label:"全部最差反例"});
+ }
+ $("quick").innerHTML=items.map(it=>'<button class="chip" data-key="'+it.key+'">'+it.label+'</button>').join("");
+}
+function draw(keepKey){
+ const tr=$("trial").value,scope=$("scope").value;
+ group=data.requests.filter(r=>(tr==="all"||r.trial===+tr)&&matchScope(r,scope));
+ const list=sortedRequests(group);
+ if(!keepKey||!group.some(r=>keyOf(r)===keepKey))
+  keepKey=list.length?keyOf(list[0]):null;
+ selectedKey=keepKey;
+ renderCards();
+ renderRounds();
+ renderDetail();
+ renderRequests();
+ renderLosses();
+}
+function selectRequest(key,reveal){
+ const row=data.requests.find(r=>keyOf(r)===key);
+ if(!row)return;
+ if(!group.some(r=>keyOf(r)===key)){
+  $("trial").value=String(row.trial);
+  $("scope").value=row.turns===5?"followup":row.turns===3?"initial":"all";
+  draw(key);
+ }else{
+  selectedKey=key;
+  renderDetail();
+  renderRequests();
+  renderLosses();
+ }
+ if(reveal)$("detailSection").scrollIntoView({behavior:"smooth",block:"start"});
+}
+$("trial").onchange=$("scope").onchange=()=>draw();
+$("sort").onchange=renderRequests;
+$("ttft").oninput=$("tpot").oninput=()=>{
+ updateTargetLabels();
+ renderCards();
+ renderRounds();
+ renderDetail();
+};
+$("rounds").onclick=e=>{
+ const b=e.target.closest("button[data-trial]");
+ if(b){$("trial").value=b.dataset.trial;draw();}
+};
+for(const id of ["requests","losses"])$(id).onclick=e=>{
+ const b=e.target.closest("button[data-key]");
+ if(b)selectRequest(b.dataset.key,false);
+};
+$("quick").onclick=e=>{
+ const b=e.target.closest("button[data-key]");
+ if(b)selectRequest(b.dataset.key,true);
+};
+$("reset").onclick=()=>{
+ $("trial").value="all";$("scope").value="followup";$("sort").value="order";
+ $("ttft").value=data.targets.ttft_ms;$("tpot").value=data.targets.tpot_ms;
+ updateTargetLabels();selectedKey=null;draw();
+};
+if(data.targets){
+ $("ttft").value=data.targets.ttft_ms;
+ $("tpot").value=data.targets.tpot_ms;
+}
+updateTargetLabels();
+renderQuick();
+draw();
+</script>
+</body></html>
