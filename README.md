@@ -34,7 +34,19 @@
 
 8 槽时，有些追问开始得太早，上一条请求还没完成，前缀也就无从复用。让客户端等同一会话的上条回答收完再发，[前两轮对照](results/followup/README.md)中 48 次追问命中从 19 次升至 47 次。算上发送前的等待，31 条更早看到首字，17 条更晚。随后换两份到达计划复测，第 4 轮虽然追问全部命中，首字 P95 却从 650.0 ms 升到 765.8 ms。
 
-在服务端加入有界同会话前缀等待（`TOKENFLOW_PREFIX_DEFER_MS=300` + `TOKENFLOW_PREFIX_DEFER_V2=1`）后，同一 4 轮到达计划下无需客户端等待，追问首字 P95 为 805.1 ms（`open` 1308.5 ms，`serial` 860.3 ms），第 4 轮从 806.9 ms 降至 577.0 ms。全体达标数仍是 114/192，低于 `serial` 的 121/192，第 3 轮 index=20 也慢于 `open` 124.3 ms、慢于 `serial` 600.4 ms。[逐条对照](results/defer/README.md)。
+在服务端加入有界同会话前缀等待（`TOKENFLOW_PREFIX_DEFER_MS=300` + `TOKENFLOW_PREFIX_DEFER_V2=1`）后，同一 4 轮到达计划下无需客户端等待，追问首字 P95 为 805.1 ms（`open` 1308.5 ms，`serial` 860.3 ms），第 4 轮从 806.9 ms 降至 577.0 ms。27 次主动等待中有 26 次等到前序完成并全部命中，1 次修正释放；全体达标数仍是 114/192，低于 `serial` 的 121/192，第 3 轮 index=20 也慢于 `open` 124.3 ms、慢于 `serial` 600.4 ms。[逐条对照](results/defer/README.md)。
+
+## 把上一轮回答也留在 KV 里，会更快还是更挤？
+
+在真实多轮对话中，默认缓存只保留输入前缀。开启 `TOKENFLOW_PREFIX_GENERATED=1` 后，只保留**确实送回过模型**的回答 token（排除未进入 KV 的最终采样 token / EOS）。6 会话 × 3 轮回放（`prefix_tokens=4096`）中，36/36 条与无缓存基线贪心输出 SHA256 100% 一致，第 2–3 轮追问平均首字从 `133.4 ms`（无缓存）与 `61.2 ms`（仅输入前缀）进一步降至 `32.4 ms`；但在紧预算压力反例（`prefix_tokens=1024`，4 会话轮询）下，更长的回答 KV 触发提前淘汰，总复用反而从 `576` 跌至 `0`、首字变慢 `13.0 ms`。[多轮回答 KV 对照](results/prefix-generated/report.md)。
+
+把 V2 有界等待与单轮共享预算 `TOKENFLOW_STEP_TOKENS=64` 联动后，3 轮均衡 2×2 双因素实验显示：`B3 (+V2 + Step 64)` 同时拿到最低背景流间隔 P95（`22.13 ms`）、最低追问首字 P95（`135.43 ms`，较 `B0` 降 60.1%）和最高 TPOT 达标吞吐（`156.59 tok/s`，+9.4%）；同时诚实保留了背景 P99 略升 `2.35 ms` 及无共享前缀短提示反例下共享预算吞吐下降 5–7% 的代价。[2×2 双因素实验](results/step-defer/report.md)。
+
+针对多会话紧预算淘汰，比较了确定性 `lru` / `freq` / `density` 及带跨退役周期活跃分层的 `decay`（`TOKENFLOW_PREFIX_EVICT`）。`budget=1024` 下 `freq/density` 在抗一次性长回答污染场景提高复用 40.0%（`3840 → 5376`），但在热点骤变场景因冷启动自淘汰锁死跌至 `2304`；`decay` 将热点骤变拉回 `6656` 并取得三类负载最高总复用与最少淘汰，但因热点骤变仍低于 `lru` 13.3% 未通过严格的 10% 单场景退化守门，因此默认策略保持 `lru`。[四策略淘汰对照](results/prefix-evict/report.md)。
+
+在紧预算（`prefix_tokens=2048`）多轮+长回答干扰+背景流+重叠追问的复合场景下，单独开启回答 KV 配合 LRU（`A_only`）总复用反而下降 30.4%，而全栈组合 `A + B + E3 (decay)` 将复用翻倍至 `18,560`（+110.1%）、追问 P95 从 `291.7 ms` 降至 `134.4 ms`、TPOT 达标吞吐升至 `113.3 tok/s`，312/312 请求输出 SHA256 与基线 100% 一致（背景 P99 略升至 `36.3 ms`）。[全栈综合对照](results/ab-combined/report.md)。
+
+![A+B+E3 全栈综合对照](results/ab-combined/ab_combined.png)
 
 ## 不用显卡也能跑
 
