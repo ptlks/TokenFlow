@@ -113,14 +113,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         return !keep;
     };
     std::map<Id,State> requests;
-    // Outstanding waits are cancelled if the worker stops between batches.
-    struct CancelWaits {
-        Channel& channel;
-        ~CancelWaits() {
-            const int left=channel.prefix_defer_active.exchange(0);
-            if (left) channel.prefix_defer_cancelled+=left;
-        }
-    } cancel_waits{bus};
+    std::deque<std::shared_ptr<Job>> arrivals;
     auto account = [&](State& state) {
         state.prefix_accounting.observe(bus,state.prefix_wait);
     };
@@ -130,12 +123,15 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         // Readers must not combine a new reservation with an old idle balance.
         bus.telemetry.update(int(scheduler.active().size()),scheduler.used(),positions,prefixes.metrics());
     };
-    auto retire = [&](Id id, double decision=0) {
+    enum class Outcome { cancelled, completed, expired };
+    struct Finished { Id id; Outcome outcome = Outcome::cancelled; };
+    auto retire = [&](Finished item, double decision=0) {
+        const auto id = item.id;
         auto& state = requests.at(id);
         scheduler.remove(id);
         if (state.slot >= 0) {
             // Sending the final frame can still cancel a slow or disconnected client.
-            if (bus.prefix_generated && state.job->cancelled) state.keep_prefix=false;
+            if (item.outcome!=Outcome::completed || state.job->cancelled) state.keep_prefix=false;
             Tokens completed_tokens;
             PrefixPool::Input cached{};
             if (state.keep_prefix && bus.prefix_generated) {
@@ -163,8 +159,14 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 account(child);
             }
         }
-        requests.erase(id);
         publish();
+        // Commit terminal counters only once retirement has succeeded.
+        if (item.outcome==Outcome::completed) ++bus.completed;
+        else if (item.outcome==Outcome::expired) {
+            ++bus.queue_expired;
+            ++bus.rejected;
+        } else ++bus.cancelled;
+        requests.erase(id);
         --bus.outstanding;
     };
     const auto gate = bus.admission;
@@ -182,35 +184,27 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             {"reason",early ? "queue_predicted" : "queue_expired"},
             {"wait_ms",now-state.job->arrival}};
         state.queue_fields(error);
-        if (early) ++bus.queue_predicted;
-        else ++bus.queue_expired;
-        ++bus.rejected;
         state.job->send(429,json::serialize(error),true);
     };
-    auto remaining = [&] {
-        std::map<Id,double> times;
-        for (const auto& req : scheduler.active()) {
-            const auto& state = requests.at(req.id);
-            if (state.job->cancelled) {
-                times[req.id] = 0;
-            } else if (config.policy == Policy::adaptive) {
+    auto snapshot = [&] {
+        return AdmissionSnapshot(scheduler,[&](Id id) {
+            const auto& state = requests.at(id);
+            return Progress{state.pos,state.produced,state.job->cancelled.load()};
+        },[&](const Request& req,Progress p) {
+            if (config.policy == Policy::adaptive) {
                 const double steps = config.use_length_history
-                    ? lengths.predict(req.prompt,req.limit,state.produced).steps
-                    : req.limit - state.produced;
-                times[req.id] = predictor.cost(req.prompt,state.pos,steps,config.slots);
-            } else {
-                times[req.id] = predictor.predict(req.prompt,req.limit,state.pos,
-                                                  state.produced,config.slots).typical;
+                    ? lengths.predict(req.prompt,req.limit,p.generated).steps
+                    : req.limit - p.generated;
+                return predictor.cost(req.prompt,p.position,steps,config.slots);
             }
-        }
-        return times;
+            return predictor.predict(req.prompt,req.limit,p.position,p.generated,config.slots).typical;
+        });
     };
-    while (!bus.stop) {
-        std::deque<std::shared_ptr<Job>> arrivals;
+    auto run_batch = [&] {
         {
             std::unique_lock lock(bus.mutex);
             if (requests.empty()) bus.ready.wait(lock,[&]{return bus.stop || !bus.inbox.empty();});
-            if (bus.stop) break;
+            if (bus.stop) return;
             for (int count=0; count<4 && !bus.inbox.empty(); ++count) {
                 arrivals.push_back(bus.inbox.front());
                 bus.inbox.pop_front();
@@ -219,25 +213,25 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         StepProfile::Frame times;
         if (profile) profile->start(times);
         // Remove disconnected clients before making a copy for admission.
-        std::vector<Id> finished;
+        std::vector<Finished> finished;
         for (auto& [id,state] : requests) {
             if (state.job->cancelled) {
-                finished.push_back(id);
-                ++bus.cancelled;
+                finished.push_back({id});
             } else if (state.slot >= 0 && config.policy == Policy::guarded) {
                 auto estimate = predictor.predict(state.input.size(),state.job->limit,state.pos,
                                                   state.produced,scheduler.active().size());
                 scheduler.update(id,estimate.early);
             }
         }
-        for (auto id : finished) retire(id);
+        for (auto item : finished) retire(item);
         finished.clear();
-        // No decode takes place between arrivals in this group.
-        std::optional<std::map<Id,double>> residuals;
-        for (auto& job : arrivals) {
+        // Keep each pulled job here until it is settled or owned by requests,
+        // including when encoding, forecasting or sending a response throws.
+        while (!arrivals.empty()) {
+            auto job = arrivals.front();
             if (job->cancelled) {
-                ++bus.cancelled;
-                --bus.outstanding;
+                bus.cancel_unfinished(*job);
+                arrivals.pop_front();
                 continue;
             }
             const double pulled=bus.request_timing ? now_ms() : 0;
@@ -248,6 +242,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 job->send(413,R"({"error":"prompt + max_tokens exceeds sequence or KV budget"})",true);
                 ++bus.rejected;
                 --bus.outstanding;
+                arrivals.pop_front();
                 continue;
             }
             int width = std::min(config.slots,1+int(scheduler.active().size()));
@@ -270,11 +265,11 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             if (gate.estimates()) {
                 const auto now = now_ms();
                 if (!gate.expired(job->arrival,now)) {
-                    if (!residuals) residuals = remaining();
-                    state.projected_wait = gate.projected_wait(scheduler,candidate,now,*residuals);
+                    const auto view = snapshot();
+                    state.projected_wait = gate.projected_wait(view.queue,candidate,now,view.remaining);
                     if (trace) {
-                        trace->arrival(scheduler,candidate,now,*state.projected_wait,predictor,
-                                       config.slots,requests,*residuals);
+                        trace->arrival(view.queue,candidate,now,*state.projected_wait,predictor,
+                                       config.slots,requests,view.remaining);
                         state.traced = true;
                     }
                     // Measure all jobs in risk-shadow. Consensus can short-circuit
@@ -282,56 +277,58 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                     if (gate.mode == Gate::risk_shadow || (gate.mode == Gate::consensus &&
                             *state.projected_wait >= gate.limit_ms)) {
                         const double start = now_ms();
-                        std::map<Id,Progress> progress;
-                        for (const auto& active : scheduler.active()) {
-                            const auto& s = requests.at(active.id);
-                            progress.emplace(active.id,Progress{s.pos,s.produced,s.job->cancelled.load()});
-                        }
-                        state.expired_draws = forecast_expirations(gate,scheduler,candidate,now,
-                            config.slots,lengths,predictor,progress);
+                        state.expired_draws = forecast_expirations(gate,view.queue,candidate,now,
+                            config.slots,lengths,predictor,view.progress);
                         state.scenario_us = (now_ms()-start)*1000;
                     }
                 }
                 if (!state.projected_wait || gate.deny_forecast(*state.projected_wait,state.expired_draws.value_or(0))) {
                     reject(state,now_ms(),state.projected_wait.has_value());
+                    if (state.projected_wait) ++bus.queue_predicted;
+                    else ++bus.queue_expired;
+                    ++bus.rejected;
                     --bus.outstanding;
+                    arrivals.pop_front();
                     continue;
                 }
             }
-            scheduler.submit(candidate);
             requests.emplace(job->id,std::move(state));
+            arrivals.pop_front();
+            scheduler.submit(candidate);
             // Once an SSE header is sent HTTP 429 is no longer possible.
             if (gate.mode == Gate::off) job->send(200,": accepted\n\n",false);
         }
-        if (gate.mode == Gate::shadow) {
+        if (gate.mode == Gate::shadow && !scheduler.waiting().empty()) {
             // The second forecast observes only the current queue. It never
             // rejects a request or affects scheduler priority.
             const double checkpoint = now_ms();
-            for (const auto& req : scheduler.waiting()) {
-                auto& state = requests.at(req.id);
+            auto due = [&](const Request& req) {
                 const double age = checkpoint-req.arrival;
-                if (state.reviewed_wait || age < gate.limit_ms*0.5 ||
-                    age >= gate.limit_ms || state.job->cancelled) continue;
-                if (!residuals) residuals = remaining();
-                state.review_at = age;
-                state.reviewed_wait = gate.review_wait(scheduler,req.id,checkpoint,*residuals);
+                return age >= gate.limit_ms*0.5 && age < gate.limit_ms && !requests.at(req.id).reviewed_wait;
+            };
+            if (std::ranges::any_of(scheduler.waiting(),due)) {
+                const auto view = snapshot();
+                for (const auto& req : view.queue.waiting()) {
+                    if (!due(req)) continue;
+                    auto& state = requests.at(req.id);
+                    state.review_at = checkpoint-req.arrival;
+                    state.reviewed_wait = gate.review_wait(view.queue,req.id,checkpoint,view.remaining);
+                }
             }
         }
         const double decision_ms = now_ms();
         for (auto& [id,state] : requests) {
             if (state.job->cancelled) {
-                finished.push_back(id);
-                ++bus.cancelled;
+                finished.push_back({id});
             } else if (state.slot < 0 && gate.expired(state.job->arrival,decision_ms)) {
                 reject(state,decision_ms,false);
-                finished.push_back(id);
+                finished.push_back({id,Outcome::expired});
             } else if (decision_ms-state.job->arrival>request_timeout_ms) {
                 send_timeout(*state.job);
-                finished.push_back(id);
-                ++bus.cancelled;
+                finished.push_back({id});
             }
         }
-        for (auto id : finished) retire(id,decision_ms);
+        for (auto item : finished) retire(item,decision_ms);
         finished.clear();
         if (profile) times.decision = now_ms();
         const auto turn=static_cast<std::uint64_t>(bus.steps.load());
@@ -371,11 +368,12 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         }
         if (n) {
             auto grants=prefixes.acquire(std::span(needs).first(n),config.capacity-scheduler.used(),trim);
+            // Record all owners before timing or sending can throw mid-batch.
+            for (int i=0;i<n;++i) fresh[i]->slot=grants[i].slot;
             for (int i=0;i<n;++i) {
                 auto& state=*fresh[i];
                 state.admitted=decision_ms;
                 if (bus.request_timing) state.timing.admit(decision_ms);
-                state.slot=grants[i].slot;
                 state.pos=state.reused=grants[i].reused;
                 auto& wait=state.prefix_wait;
                 if (wait.reason==DeferReason::completed && grants[i].reused>0 &&
@@ -392,7 +390,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         bus.opportunities = scheduler.metrics().opportunities;
         bus.blocked = scheduler.metrics().blocked_rounds;
         bus.margin = scheduler.metrics().margin;
-        if (!width) continue;
+        if (!width) return;
         llama_batch_ext_clear(batch.get());
         bool prefill = false;
         std::array<int,8> fed_input{};
@@ -468,14 +466,12 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             // Retire all terminal sequences before advancing peak reservations,
             // including cancellations during a prefill chunk with no logits.
             if (state.job->cancelled) {
-                ++bus.cancelled;
-                finished.push_back(req.id);
+                finished.push_back({req.id});
                 continue;
             }
             if (synced-state.job->arrival>request_timeout_ms) {
                 send_timeout(*state.job);
-                ++bus.cancelled;
-                finished.push_back(req.id);
+                finished.push_back({req.id});
                 continue;
             }
             if (state.row<0) continue;
@@ -573,18 +569,30 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                     tail += "data: " + json::serialize(event) + "\n\n";
                 }
                 state.job->send(200,tail+"data: [DONE]\n\n",true);
-                ++bus.completed;
-                finished.push_back(req.id);
+                finished.push_back({req.id,Outcome::completed});
             }
         }
-        for (auto id : finished) retire(id);
+        for (auto item : finished) retire(item);
         scheduler.advance_round();
         if (profile) profile->emit(times);
+    };
+    std::exception_ptr failure;
+    try {
+        while (!bus.stop) run_batch();
+    } catch (...) {
+        failure = std::current_exception();
     }
+    bus.request_stop();
+    cancel_requests(bus,scheduler,requests,[&](int slot){ release(ctx,slot); },failure);
+    for (auto& job : arrivals) bus.cancel_unfinished(*job);
+    arrivals.clear();
+    bus.cancel_inbox();
+    publish();
     if (profile) std::cout << "Z " << bus.steps.load() << ' ' << bus.completed.load()
                            << ' ' << bus.cancelled.load() << std::endl;
     if (trace) std::cout << "Z " << bus.completed.load() << ' ' << bus.queue_expired.load()
                          << ' ' << bus.cancelled.load() << std::endl;
+    if (failure) std::rethrow_exception(failure);
 }
 
 int env_int(const char* key,int fallback,int low,int high) {
@@ -681,6 +689,9 @@ int main(int argc,char** argv) try {
     if (port<1 || port>65535) throw std::invalid_argument("port");
     ggml_backend_load_all_from_path(argv[2]);
     llama_backend_init();
+    struct BackendGuard {
+        ~BackendGuard() { llama_backend_free(); }
+    } backend;
     if (!llama_supports_gpu_offload()) throw std::runtime_error("GPU backend missing");
     auto params = llama_model_default_params();
     params.n_gpu_layers = -1;
@@ -709,9 +720,6 @@ int main(int argc,char** argv) try {
     config.protect_ready = name=="adaptive-turn" || config.peak_reservation;
     if (name=="adaptive-one") config.skip_limit = 1;
     serve(bus,port,[&]{infer(bus,ctx,model.get(),config);});
-    context.reset();
-    model.reset();
-    llama_backend_free();
     return 0;
 } catch (const std::exception& ex) {
     std::cerr << ex.what() << '\n';

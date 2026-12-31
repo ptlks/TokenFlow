@@ -1,5 +1,5 @@
-"""Local transport test for slow readers, disconnect storms and reuse."""
-from contextlib import closing
+"""Local transport test for slow readers, disconnects, final writes and loaded shutdown."""
+from contextlib import ExitStack, closing
 import http.client
 import json
 import socket
@@ -80,14 +80,25 @@ try:
             c.close()
     wait_for(outstanding=0,rejected=5,queue_full=1,cancelled=35,pending_bytes=0)
     reuse()
-    wait_for(completed=4,pending_frames=0,pending_bytes=0)
-    print("3 slow streams, 32 disconnects, 1 queue rejection, 4 reuses verified")
+    wait_for(completed=4,cancelled=35,outstanding=0,pending_frames=0,pending_bytes=0)
+    # Keep all three sockets open so only server shutdown can cancel them.
+    with ExitStack() as clients:
+        clients.enter_context(closing(send("active")))
+        wait_for(outstanding=1,active=1,reserved=12,positions=4)
+        clients.enter_context(closing(send("waiting")))
+        wait_for(outstanding=2,queued=1,prefix_defer_active=1)
+        clients.enter_context(closing(send("inbox")))
+        wait_for(outstanding=3,active=1,queued=2,prefix_defer_active=1,cancelled=35)
+        server.terminate()
+        status=server.wait(timeout=8)
+        assert status==0,status
+    print("3 slow streams, 32 disconnects, 1 queue rejection, 4 final writes and loaded shutdown verified")
 finally:
     if server.poll() is None:
         server.terminate()
-    try:
-        assert server.wait(timeout=8)==0
-    except subprocess.TimeoutExpired:
-        server.kill()
-        server.wait()
-        raise
+        try:
+            server.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+            raise

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -58,6 +59,26 @@ struct Channel {
                     steps{}, tokens{}, bypasses{}, opportunities{}, blocked{}, calibrated{};
     std::atomic_bool stop{};
     std::atomic<double> margin{0.2};
+
+    void request_stop() {
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+        }
+        ready.notify_all();
+    }
+
+    void cancel_unfinished(Job& job) {
+        job.cancelled = true;
+        ++cancelled;
+        --outstanding;
+    }
+
+    void cancel_inbox() {
+        std::lock_guard lock(mutex);
+        for (auto& job : inbox) cancel_unfinished(*job);
+        inbox.clear();
+    }
 };
 
 // One instance per request. Upgrading a live wait changes its budget but
@@ -90,5 +111,23 @@ struct PrefixAccounting {
         }
     }
 };
+
+// Shutdown never transfers KV to another request. A failed backend release
+// must not prevent the remaining slots and counters from being settled.
+inline void cancel_requests(Channel& bus, Scheduler& scheduler, auto& requests,
+                            auto&& release_slot, std::exception_ptr& failure) {
+    const double now = now_ms();
+    for (auto& [id,state] : requests) {
+        release_prefix_wait(state.prefix_wait,DeferReason::cancelled,now);
+        state.prefix_accounting.observe(bus,state.prefix_wait);
+        scheduler.remove(id);
+        if (state.slot >= 0) {
+            try { release_slot(state.slot); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+        }
+        bus.cancel_unfinished(*state.job);
+    }
+    requests.clear();
+}
 void serve(Channel& channel, unsigned short port, std::function<void()> engine);
 }

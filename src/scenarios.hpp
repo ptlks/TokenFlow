@@ -14,6 +14,24 @@ struct Progress {
     bool cancelled;
 };
 
+// Read each cancellation flag once per forecast. A cancelled waiter must
+// never be dispatched, even virtually. A running job releases at time zero.
+struct AdmissionSnapshot {
+    Scheduler queue;
+    std::map<Id,Progress> progress;
+    std::map<Id,double> remaining;
+
+    AdmissionSnapshot(const Scheduler& live, auto&& read, auto&& estimate) : queue(live) {
+        for (const auto& req : live.waiting())
+            if (read(req.id).cancelled) queue.remove(req.id);
+        for (const auto& req : live.active()) {
+            const auto p = read(req.id);
+            progress.emplace(req.id,p);
+            remaining.emplace(req.id,p.cancelled ? 0.0 : estimate(req,p));
+        }
+    }
+};
+
 // Build only from state available at arrival. Each job gets its own
 // permutation so "long" samples don't all occur in the same virtual queue.
 inline int forecast_expirations(const Admission& gate, const Scheduler& live,

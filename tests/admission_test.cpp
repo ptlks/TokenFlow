@@ -54,6 +54,35 @@ int main() {
         check(observe.projected_wait(ordered,job(4,10,3),0,{{3,1}})==0);
         check(ordered.waiting().front().estimate==5 && ordered.active().empty());
     }
+    {
+        Scheduler live({100,1,Policy::adaptive});
+        live.submit({1,4,2,0,12,0,0});
+        live.step(0);
+        live.submit({2,4,12,0,157,0,0,4}); // Protected head cannot be bypassed.
+        const auto target = job(3,5,25);
+        LengthHistory history;
+        Online speed;
+        auto snapshot = [&](bool cancel_head, bool cancel_active=false) {
+            return AdmissionSnapshot(live,[&](Id id) {
+                return id==1 ? Progress{4,1,cancel_active} : Progress{0,0,id==2 && cancel_head};
+            },[](const Request& req,Progress) { return req.estimate; });
+        };
+        auto forecast = [&](const AdmissionSnapshot& view) {
+            const double wait = consensus.projected_wait(view.queue,target,5,view.remaining);
+            const int expired = forecast_expirations(consensus,view.queue,target,5,1,
+                                                       history,speed,view.progress);
+            return std::pair{wait,expired};
+        };
+        auto [blocked,late] = forecast(snapshot(false));
+        check(late==Admission::draws && consensus.deny_forecast(blocked,late));
+        auto [wait,expired] = forecast(snapshot(true));
+        check(wait==17 && expired==0 && !consensus.deny_forecast(wait,expired));
+        check(forecast(snapshot(true,true))==std::pair{5.0,0});
+        live.submit(target);
+        const auto review = snapshot(true);
+        check(shadow.review_wait(review.queue,target.id,5,review.remaining)==17);
+        check(live.waiting().size()==2 && live.waiting().front().id==2);
+    }
     for (auto [n,m] : {std::pair{"120000","expire"},{"-1","predict"},{"0","predict"},
                         {"2x","expire"},{"1","off"},{"1","typo"},{"",""},{"99999999999",""}}) {
         bool failed = false;

@@ -48,7 +48,7 @@ class Session : public std::enable_shared_from_this<Session> {
                 if (!self->writes.empty()) self->flush();
                 else if (self->done) {
                     // A successful final write may beat the worker's cancellation check at retirement.
-                    if (self->bus.prefix_generated) self->pending.reset();
+                    self->pending.reset();
                     self->close();
                 }
             });
@@ -194,10 +194,11 @@ class Session : public std::enable_shared_from_this<Session> {
         stream.expires_never();
         stream.socket().async_read_some(net::buffer(&byte,1),
             [self](beast::error_code,std::size_t){self->close();});
-        ++bus.outstanding;
         {
             std::lock_guard lock(bus.mutex);
+            if (bus.stop) return close();
             bus.inbox.push_back(job);
+            ++bus.outstanding;
         }
         bus.ready.notify_one();
     }
@@ -227,18 +228,29 @@ void serve(Channel& bus,unsigned short port,std::function<void()> engine) {
     accept();
     std::clog << "Ready http://127.0.0.1:" << port << std::endl;
     std::exception_ptr failure;
-    std::thread worker([&] {
-        try { engine(); }
-        catch (...) { failure = std::current_exception(); io.stop(); }
-    });
-    io.run();
-    {
+    auto record_failure = [&] {
         std::lock_guard lock(bus.mutex);
-        bus.stop = true;
+        if (!failure) failure = std::current_exception();
+    };
+    {
+        std::thread worker([&] {
+            try { engine(); }
+            catch (...) { record_failure(); }
+            io.stop();
+        });
+        struct Shutdown {
+            Channel& bus;
+            std::thread& worker;
+            ~Shutdown() {
+                bus.request_stop();
+                if (worker.joinable()) worker.join();
+                // The engine may have exited before it could pull any jobs.
+                bus.cancel_inbox();
+            }
+        } shutdown{bus,worker};
+        try { io.run(); }
+        catch (...) { record_failure(); }
     }
-    bus.ready.notify_one();
-    worker.join();
-    bus.inbox.clear();
     if (failure) std::rethrow_exception(failure);
 }
 }
