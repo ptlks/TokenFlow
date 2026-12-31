@@ -66,7 +66,7 @@ def request(item, index, target, limit, *, measure_chunks=False,cache_key=None,v
         body["prompt_cache_key"]=cache_key
     digest=hashlib.sha256() if verify_output else None
     payload = json.dumps(body,ensure_ascii=False).encode()
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    conn = None
     time.sleep(max(0,target-time.monotonic()))
     sent = time.monotonic()
     record = {"id":uid,"index":index,"lang":lang,"lag_ms":(sent-target)*1000}
@@ -74,28 +74,37 @@ def request(item, index, target, limit, *, measure_chunks=False,cache_key=None,v
         record["chunks_ms"]=[]
     first = None
     try:
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
         conn.request("POST","/v1/chat/completions",payload,{"Content-Type":"application/json"})
         response = conn.getresponse()
         record["status"] = response.status
         if response.status != 200:
+            record["ok"] = False
             if response.status == 429:
                 detail = json.load(response)
+                record["outcome"] = detail.get("reason", "http_429")
                 for key in ("reason","max_queue_ms","wait_ms","predicted_wait_ms",
                             "review_at_ms","reviewed_wait_ms","expired_draws","draws","scenario_us","trace_id"):
                     if key in detail:
                         record[key] = detail[key]
+            else:
+                record["outcome"] = "http_error"
             return record
+        done = False
         for line in response:
             if line.strip()==b"data: [DONE]":
-                record["ok"] = first is not None and "tokens" in record
+                done = True
                 break
             if not line.startswith(b"data: "):
                 continue
             chunk = json.loads(line[6:])
             if "error" in chunk:
+                record["error"] = str(chunk["error"])
+                record["outcome"] = "server_timeout" if chunk["error"] == "timeout" else "stream_error"
                 break
             choice = chunk["choices"][0]
-            if choice["delta"]["content"]:
+            content = choice.get("delta", {}).get("content")
+            if content:
                 now=time.monotonic()
                 if first is None:
                     first = now
@@ -103,15 +112,27 @@ def request(item, index, target, limit, *, measure_chunks=False,cache_key=None,v
                 if measure_chunks:
                     record["chunks_ms"].append(round((now-sent)*1000,6))
                 if digest is not None:
-                    digest.update(choice["delta"]["content"].encode())
+                    digest.update(content.encode())
             if "tokenflow" in chunk:
                 record.update(chunk["tokenflow"])
                 record["finish"] = choice["finish_reason"]
-    except (OSError,http.client.HTTPException,ValueError) as error:
-        record["error"] = type(error).__name__
+        record["ok"] = done and first is not None and "tokens" in record
+        if not record["ok"]:
+            record.setdefault("outcome", "incomplete_stream")
+    except (OSError, http.client.HTTPException) as exc:
+        record.update(ok=False, outcome="transport_error", error=type(exc).__name__)
+    except ValueError as exc:
+        outcome = "http_429" if record.get("status") == 429 else "incomplete_stream"
+        record.update(ok=False, outcome=outcome, error=type(exc).__name__)
     finally:
         record["e2e_ms"] = (time.monotonic()-sent)*1000
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except (OSError, http.client.HTTPException) as exc:
+                # Keep any more specific failure from the response.
+                if "outcome" not in record:
+                    record.update(ok=False, outcome="transport_error", error=type(exc).__name__)
     if digest is not None:
         record["output_sha256"]=digest.hexdigest()
     return record

@@ -12,14 +12,18 @@ def connect():
     return http.client.HTTPConnection("127.0.0.1",port,timeout=5)
 
 
-def send(name,**options):
+def send(name,*,body_size=None,**options):
     client=connect()
     try:
         client.connect()
         if name=="flood":
             client.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,1024)
-        client.request("POST","/v1/chat/completions",json.dumps(
-            dict(messages=[dict(role="user",content=name)],stream=True,**options)))
+        body=json.dumps(dict(messages=[dict(role="user",content=name)],stream=True,**options)).encode()
+        if body_size is not None:
+            # JSON whitespace exercises the HTTP limit without growing the prompt.
+            body=body.ljust(body_size)
+            assert len(body)==body_size
+        client.request("POST","/v1/chat/completions",body)
         return client
     except BaseException:
         client.close()
@@ -38,14 +42,18 @@ def wait_for(**expected):
         except ConnectionRefusedError:
             time.sleep(.03)
             continue
+        recent=s["recent"]
+        first,tpot=recent["first_token_samples"],recent["tpot_samples"]
+        assert type(first) is int and type(tpot) is int,recent
+        assert 0<=tpot<=first<=recent["count"],recent
         if all(s[k]==v for k,v in expected.items()):
             return s
         time.sleep(.01)
     raise AssertionError((s,expected))
 
 
-def reuse():
-    with closing(send("ok")) as c:
+def reuse(*,body_size=None):
+    with closing(send("ok",body_size=body_size)) as c:
         r=c.getresponse()
         assert r.status==200 and r.read().endswith(b"[DONE]\n\n")
 
@@ -79,8 +87,13 @@ try:
         for c in held:
             c.close()
     wait_for(outstanding=0,rejected=5,queue_full=1,cancelled=35,pending_bytes=0)
-    reuse()
-    wait_for(completed=4,cancelled=35,outstanding=0,pending_frames=0,pending_bytes=0)
+    reuse(body_size=65536)
+    before=wait_for(completed=4,cancelled=35,rejected=5,outstanding=0,pending_frames=0,pending_bytes=0)
+    with closing(send("ok",body_size=65537)) as c:
+        r=c.getresponse()
+        assert r.status==413,r.status
+        assert json.load(r)["error"]=="payload too large"
+    wait_for(rejected=before["rejected"]+1,completed=4,cancelled=35,queue_full=1,outstanding=0)
     # Keep all three sockets open so only server shutdown can cancel them.
     with ExitStack() as clients:
         clients.enter_context(closing(send("active")))
@@ -92,7 +105,8 @@ try:
         server.terminate()
         status=server.wait(timeout=8)
         assert status==0,status
-    print("3 slow streams, 32 disconnects, 1 queue rejection, 4 final writes and loaded shutdown verified")
+    print("3 slow streams, 32 disconnects, 1 queue rejection, 4 final writes, "
+          "HTTP body limit, recent sample counts and loaded shutdown verified")
 finally:
     if server.poll() is None:
         server.terminate()

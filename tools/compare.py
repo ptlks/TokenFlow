@@ -22,6 +22,18 @@ def metrics():
         client.close()
 
 
+def wait_idle(timeout=5.0):
+    # The client can receive [DONE] just before the worker retires the job.
+    deadline = time.monotonic() + timeout
+    while True:
+        stats = metrics()
+        if stats["reserved"] == stats["active"] == stats["outstanding"] == 0:
+            return stats
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"server did not drain within {timeout}s: {stats}")
+        time.sleep(.01)
+
+
 def stream(index, count, start, instruction="Count from 1 to 100.", limit=64):
     body = json.dumps({"stream": True, "messages": [{"role":"user",
                        "content":" x"*count + "\n"+instruction}], "max_tokens":limit})
@@ -105,7 +117,10 @@ def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None,
                 server.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 server.kill()
-                server.wait()
+                code = server.wait()
+                print(json.dumps({"level":"warning", "event":"server_shutdown_timeout",
+                                  "policy":policy, "forced_kill":True, "exit_code":code}),
+                      file=sys.stderr, flush=True)
 
 
 def run(policy):
@@ -117,8 +132,8 @@ def run(policy):
             tasks = [pool.submit(stream,index,count,start)
                      for index,count in enumerate([3900,1900,3300,900])]
             samples = [task.result() for task in tasks]
-        final = metrics()
-        assert final["completed"] == initial["completed"]+4 and not final["reserved"]
+        final = wait_idle()
+        assert final["completed"] == initial["completed"]+4
         if policy == "guarded":
             subprocess.run([sys.executable,"tests/overload.py",str(PORT)],check=True)
         return {"policy":policy,"samples":samples,
