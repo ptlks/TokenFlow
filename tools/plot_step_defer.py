@@ -176,6 +176,15 @@ def fmt_rates(values):
     return "/".join(fmt_rate(value) for value in values)
 
 
+def gpu_name(value):
+    if isinstance(value, dict):
+        name = value.get("name")
+        return name.strip() if isinstance(name, str) and name.strip() else "n/a"
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return "n/a"
+
+
 def is_adverse(value, baseline, direction):
     if value is None or baseline is None:
         return False
@@ -487,7 +496,7 @@ def draw_step(plot_data, out_dir):
     step_tokens = config.get("step_tokens", "n/a")
     tpot_target = to_float(config.get("tpot_target_ms"))
     tpot_text = "n/a" if tpot_target is None else f"{tpot_target:.1f}"
-    gpu = config.get("gpu") or "n/a"
+    gpu = gpu_name(config.get("gpu"))
     generated = plot_data.get("generated_at") or "n/a"
     tick_labels = arm_tick_labels(config)
     xs = list(range(len(ARMS)))
@@ -498,8 +507,8 @@ def draw_step(plot_data, out_dir):
         top=0.785,
         bottom=0.155,
         left=0.065,
-        right=0.985,
-        wspace=0.25,
+        right=0.905,
+        wspace=0.27,
         hspace=0.44,
     )
     fig.text(
@@ -880,13 +889,12 @@ def draw_step(plot_data, out_dir):
         0.045,
         0.068,
         (
-            "B0 = base | B1 = +prefix_defer_v2 | B2 = +step tokens | "
-            "B3 = +both.  Panel A: lower latency is better; interaction = "
-            "(B3-B2)-(B1-B0), positive = worse latency.  "
-            "Red outline = worse than B0 per metric direction."
+            "B0=base | B1=+defer_v2 | B2=+step tokens | B3=+both. "
+            "Lower latency better. Interaction=(B3-B2)-(B1-B0), positive=worse. "
+            "Red outline=worse than B0. All regressions retained."
         ),
         color=DIM,
-        fontsize=8.2,
+        fontsize=7.8,
     )
     fig.text(
         0.045,
@@ -894,11 +902,10 @@ def draw_step(plot_data, out_dir):
         (
             f"Config: trials={trials} | slots={slots} | defer_ms={defer_ms} | "
             f"step_tokens={step_tokens} | TPOT target={tpot_text} ms | "
-            f"GPU: {gpu} | Generated: {generated} | "
-            "All counterexample regressions are retained without filtering."
+            f"GPU: {gpu} | Generated: {generated}"
         ),
         color=DIM,
-        fontsize=8.2,
+        fontsize=7.8,
     )
 
     return export(fig, out_dir, "step_defer")
