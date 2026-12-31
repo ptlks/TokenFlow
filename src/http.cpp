@@ -59,8 +59,12 @@ class Session : public std::enable_shared_from_this<Session> {
         if (closed || done) return;
         if (!started) {
             std::string type = html ? "text/html" : status == 200 && !last ? "text/event-stream" : "application/json";
-            body = "HTTP/1.1 " + std::to_string(status) + (status==200 ? " OK" : " Error") +
-                   "\r\nContent-Type: " + type + "; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" + body;
+            const char* reason = status==200 ? " OK" : status==413 ? " Payload Too Large" : " Error";
+            // A rejected upload can still have unread bytes when the socket closes.
+            const auto length = status==413 ? "Content-Length: " + std::to_string(body.size()) + "\r\n" : "";
+            body = "HTTP/1.1 " + std::to_string(status) + reason +
+                   "\r\nContent-Type: " + type + "; charset=utf-8\r\n" + length +
+                   "Cache-Control: no-cache\r\nConnection: close\r\n\r\n" + body;
             started = true;
         }
         done = last;
@@ -115,6 +119,8 @@ class Session : public std::enable_shared_from_this<Session> {
                 {"recent",json::object{{"count",snapshot.count}, {"window",Telemetry::window},
                     {"max_skips",snapshot.max_skips}, {"wait_p95_ms",optional(snapshot.wait_p95)},
                     {"service_p95_ms",optional(snapshot.service_p95)},
+                    {"first_token_samples",snapshot.first_token_samples},
+                    {"tpot_samples",snapshot.tpot_samples},
                     {"first_token_p95_ms",optional(snapshot.first_token_p95)},
                     {"tpot_p95_ms",optional(snapshot.tpot_p95)}}},
                 {"completed",bus.completed.load()}, {"cancelled",bus.cancelled.load()},
@@ -209,6 +215,10 @@ public:
         stream.expires_after(std::chrono::seconds(10));
         parser.body_limit(65536);
         http::async_read(stream,buffer,parser,[self=shared_from_this()](beast::error_code error,std::size_t) {
+            if (error==http::error::body_limit) {
+                ++self->bus.rejected;
+                return self->output(413,R"({"error":"payload too large"})",true);
+            }
             if (error) return self->close();
             self->request();
         });

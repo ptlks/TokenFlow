@@ -24,6 +24,7 @@ public:
     struct Snapshot {
         Load load{};
         int count{}, max_skips{};
+        int first_token_samples = 0, tpot_samples = 0;
         std::optional<double> wait_p95, service_p95, first_token_p95, tpot_p95;
     };
 
@@ -61,6 +62,8 @@ public:
         }
         out.wait_p95 = p95(waits);
         out.service_p95 = p95(service);
+        out.first_token_samples = static_cast<int>(first.size());
+        out.tpot_samples = static_cast<int>(tpot.size());
         out.first_token_p95 = p95(first);
         out.tpot_p95 = p95(tpot);
         return out;

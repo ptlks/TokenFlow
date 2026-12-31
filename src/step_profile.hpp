@@ -38,6 +38,11 @@ public:
                       << " 2048 " << bus.prefill_test << ' ' << bus.step_tokens << '\n';
             return;
         }
+        // slot_report.events matches P1 verbatim and counts every line as a frame.
+        // Keep custom settings in a companion header on the diagnostic stream.
+        if (!bus.step_tokens && bus.chunk_tokens!=64)
+            std::clog << "P1 " << bus.slots << ' ' << bus.engine_slots << ' ' << bus.batch_size
+                      << " chunk_tokens=" << bus.chunk_tokens << '\n';
         std::cout << (bus.step_tokens?"P2 ":"P1 ") << bus.slots << ' ' << bus.engine_slots << ' ' << bus.batch_size;
         if (bus.step_tokens) std::cout << ' ' << bus.step_tokens;
         std::cout << '\n';
