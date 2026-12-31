@@ -161,6 +161,8 @@ TOKENFLOW_ENGINE_SLOTS=8 TOKENFLOW_PREFIX_SLOTS=8 TOKENFLOW_PREFIX_TOKENS=4096 b
 
 截止在调度轮次检查。前序若在同步批次结束后才释放追问，等待可能越过截止，超出量记在 `overrun_ms`。`/metrics` 增加 `prefix_defer_ms`、`prefix_deferred`、`prefix_defer_active`、`prefix_defer_timeout`、`prefix_defer_completed`、`prefix_defer_hits`、`prefix_defer_cancelled`、`prefix_defer_over_cap`、`prefix_defer_low_gain`、`prefix_defer_revised`。仅当开启且请求带有效会话键时，SSE 末帧 `tokenflow.prefix_defer_v1` 给出 `reason`、`defer_ms`、`overrun_ms`、`parent_hit`，有估时结果时另含 `remaining_ms`、`saving_ms`。
 
+`TOKENFLOW_PREFIX_DEFER_V2=1` 开启拥塞感知有界等待，默认 `0`。仅在接近满槽（`active >= slots - 1`）且前序已进入解码阶段时，才启用同批外部性收益，并从主动等待起算一次性把上限放宽到 `2D`；进入后即使压力回落也不撤回这部分收益。`/metrics` 增加 `prefix_defer_v2`。v2 下 SSE 末帧 `tokenflow.prefix_defer_v1` 另含 `congestion_entered`，有估时结果时还含 `decision_width`、`decision_waiting`、`decode_jobs`、`parent_produced`、`parent_prefill_left`、`effective_saving_ms`、`budget_ms`。
+
 运行 `python3 tests/prefix_defer_http.py` 可做真实 GPU 校验；离线单测为 `python3 tests/prefix_defer_test.py`。
 
 ## 慢客户端和断开

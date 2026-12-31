@@ -17,6 +17,7 @@ import width_load
 
 DEFER_MS=300
 ARMS=("open","serial",f"defer{DEFER_MS}")
+ARCHIVE=ROOT/"results/defer"
 MODEL_SHA="626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d"
 DIGEST="286a6e9a5a413b3272ae9c0b5a20d327983dea1c24342ae28cb244a6da65185c"
 
@@ -474,6 +475,24 @@ class PrefixDefer(unittest.TestCase):
         bad=deepcopy(records)
         bad[(2,"serial")]["gpu"]["driver_version"]="9.9.9"
         self.check_rejected(bad,r"device or driver changed")
+
+    def test_archive(self):
+        data=report.read(ARCHIVE,defer_ms=DEFER_MS)
+        rows,conditions,paired=data
+        self.assertEqual((len(rows),len(conditions),len(paired)),(576,12,192))
+        self.assertTrue(all(r.get("prefix_defer_v2") for r in rows))
+        with TemporaryDirectory() as tmp:
+            out=Path(tmp)
+            report.render(data,out,defer_ms=DEFER_MS)
+            for file in ("summary.csv","paired.csv","conditions.csv","index.html","README.md"):
+                self.assertEqual((ARCHIVE/file).read_bytes(),(out/file).read_bytes(),file)
+        for file in ("prefix_defer.png","prefix_defer.pdf"):
+            self.assertTrue((ARCHIVE/file).is_file(),file)
+        text=(ARCHIVE/"README.md").read_text(encoding="utf8")
+        self.assertIn("TOKENFLOW_PREFIX_DEFER_V2=1",text)
+        self.assertIn("![三组追问首字 P95 与逐条 defer 提前量](prefix_defer.png)",text)
+        self.assertIn("`defer300-v2` 的 114/192",text)
+        self.assertIn("慢于 `open` 124.3 ms、慢于 `serial` 600.4 ms",text)
 
 
 if __name__=="__main__":

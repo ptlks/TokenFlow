@@ -169,6 +169,7 @@ def read(source,*,defer_ms=300,verify_data=False):
     blocks=source_histories() if verify_data else None
     identity={}
     config_ref=gpu_ref=None
+    prefix_defer_v2=False
     rows,conditions=[],[]
     counters_by_run={}
     for trial in TRIALS:
@@ -198,6 +199,7 @@ def read(source,*,defer_ms=300,verify_data=False):
             if config_ref is None:
                 config_ref=cfg
                 gpu_ref=(gpu["name"],gpu["driver_version"])
+                prefix_defer_v2=bool(cfg.get("prefix_defer_v2",False))
             require(cfg==config_ref,"configuration changed between runs")
             require((gpu["name"],gpu["driver_version"])==gpu_ref,
                     "device or driver changed between runs")
@@ -263,7 +265,7 @@ def read(source,*,defer_ms=300,verify_data=False):
                     first_text_service_ms=t["first_text_service_ms"],
                     prefill_rounds=t["prefill_rounds"],decode_rounds=t["decode_rounds"],
                     planned_ttft_ms=planned_ttft,planned_e2e_ms=planned_e2e,
-                    met=met,planned_met=planned_met,**event))
+                    met=met,planned_met=planned_met,prefix_defer_v2=prefix_defer_v2,**event))
             counters=b.get("counters")
             required_counters=("prefill_tokens","decode_tokens","completed","cancelled",
                                "rejected","write_overflows","prefix_hits","prefix_lookups",
@@ -416,15 +418,22 @@ def write_csv(path,rows):
         writer.writerows(map(rounded,rows))
 
 
-def readme(stats,paired,defer_ms):
+def readme(stats,paired,defer_ms,prefix_defer_v2=False):
     arms=("open","serial",f"defer{defer_ms}")
     by_stat={(s["trial"],s["scope"],s["arm"]):s for s in stats}
+    if prefix_defer_v2:
+        intro=(f"三组分别为按计划发送（`open`）、等同一会话上一条收完再发（`serial`），"
+               f"以及按计划发送并开启服务端 `TOKENFLOW_PREFIX_DEFER_MS={defer_ms}` 与 "
+               f"`TOKENFLOW_PREFIX_DEFER_V2=1`（拥塞感知有界等待）的 `defer{defer_ms}`。")
+    else:
+        intro=(f"三组分别为按计划发送（`open`）、等同一会话上一条收完再发（`serial`），"
+               f"以及按计划发送并开启服务端 `TOKENFLOW_PREFIX_DEFER_MS={defer_ms}`"
+               f"（`defer{defer_ms}`）。")
     lines=["# 有界前缀等待三组配对报告","",
            "[逐条交互对照](index.html) · [配对数据](paired.csv) · "
            "[统计汇总](summary.csv) · [运行条件](conditions.csv)","",
-           f"三组分别为按计划发送（`open`）、等同一会话上一条收完再发（`serial`），"
-           f"以及按计划发送并开启服务端 `TOKENFLOW_PREFIX_DEFER_MS={defer_ms}`"
-           f"（`defer{defer_ms}`）。","",
+           intro,"",
+           "![三组追问首字 P95 与逐条 defer 提前量](prefix_defer.png)","",
            "## 1–4 轮追问首字 P95（从计划时刻计）","",
            f"|轮次|`open`|`serial`|`defer{defer_ms}`|","|---|---:|---:|---:|"]
     for trial in (*TRIALS,"all"):
@@ -465,9 +474,39 @@ def readme(stats,paired,defer_ms):
                 f"对 {worst[key]:.1f} ms，慢 {delta:.1f} ms。")
         else:
             lines.append(f"- defer 慢于 {shown}：无（最差差值 {delta:.1f} ms）。")
+    if prefix_defer_v2:
+        worst=max(follow,key=lambda p:max(
+            p["defer_planned_ttft_ms"]-p["open_planned_ttft_ms"],
+            p["defer_planned_ttft_ms"]-p["serial_planned_ttft_ms"]))
+        slow_open=worst["defer_planned_ttft_ms"]-worst["open_planned_ttft_ms"]
+        slow_serial=worst["defer_planned_ttft_ms"]-worst["serial_planned_ttft_ms"]
+        n=by_stat[("all","all",arms[2])]["n"]
+        serial_met=by_stat[("all","all","serial")]["planned_met"]
+        defer_met=by_stat[("all","all",arms[2])]["planned_met"]
+        lines.extend(["",
+            f"拥塞感知有界等待扩大了可等待的窗口，但并不总是更快："
+            f"第 {worst['trial']} 轮 `index={worst['index']}` 慢于 `open` "
+            f"{slow_open:.1f} ms、慢于 `serial` {slow_serial:.1f} ms。"
+            f"全体 {n} 条达标数中，`serial` 为 {serial_met}/{n}，仍略高于 "
+            f"`defer{defer_ms}-v2` 的 {defer_met}/{n}。"])
     lines.extend(["","`planned_ttft_ms = lag_ms + ttft_ms`，含等待与发送偏移；"
                   "`planned_met` 要求从计划时刻起首字不超过 500 ms 且每 token 时间不超过 25 ms。"
                   "逐条数值见 `paired.csv`，运行条件与完整 defer 计数器见 `conditions.csv`。",""])
+    if prefix_defer_v2:
+        lines.extend(["## 复算和绘图","",
+            "离线复算只需 Python 3.11+ 标准库；绘图另需 "
+            "[Matplotlib](../../tools/requirements-plot.txt) 和中文字体。","",
+            "~~~bash",
+            f"python3 tools/prefix_defer_report.py results/defer build/prefix-defer-check --defer-ms {defer_ms}",
+            f"python3 tools/plot_prefix_defer.py results/defer build/prefix-defer-check --defer-ms {defer_ms} --pdf",
+            "~~~","",
+            "按[运行说明](../../docs/usage.md)准备模型和服务后，可用 "
+            f"`python3 tools/width_load.py build/new-defer --prefix-defer-ms {defer_ms} --prefix-defer-v2` "
+            "按同一到达计划重新采集：","",
+            "~~~bash",
+            f"python3 tools/width_load.py build/new-defer --prefix-defer-ms {defer_ms} --prefix-defer-v2",
+            f"python3 tools/prefix_defer_report.py build/new-defer build/new-defer-report --defer-ms {defer_ms} --verify-data",
+            "~~~",""])
     return "\n".join(lines)
 
 
@@ -512,11 +551,13 @@ def render(data,out,*,defer_ms=None):
         defer_ms=int(deferred[0][5:])
     defer_arm=f"defer{defer_ms}"
     stats=summarize(rows,defer_arm)
+    prefix_defer_v2=bool(rows and rows[0].get("prefix_defer_v2"))
     out.mkdir(parents=True,exist_ok=True)
     write_csv(out/"summary.csv",stats)
     write_csv(out/"paired.csv",paired)
     write_csv(out/"conditions.csv",conditions)
-    (out/"README.md").write_text(readme(stats,paired,defer_ms),encoding="utf8",newline="\n")
+    (out/"README.md").write_text(readme(stats,paired,defer_ms,prefix_defer_v2),
+                                  encoding="utf8",newline="\n")
     render_page(rows,paired,defer_ms,out)
     return stats
 

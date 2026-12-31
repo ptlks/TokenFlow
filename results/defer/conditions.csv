@@ -1,0 +1,13 @@
+trial,arm,slots,name,driver_version,memory.used,temperature.gpu,steps,mean_active,peak_reserved,evictions,max_lag_ms,prefix_deferred,prefix_defer_timeout,prefix_defer_completed,prefix_defer_hits,prefix_defer_cancelled,prefix_defer_over_cap,prefix_defer_low_gain,prefix_defer_revised
+1,open,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,57,486,2.967,5446,25,0.387,0,0,0,0,0,0,0,0
+1,serial,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,57,498,2.819,5087,19,361.726,0,0,0,0,0,0,0,0
+1,defer300,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,60,521,2.704,5423,20,0.401,4,0,4,4,0,1,1,0
+2,open,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,58,214,7.14,5060,41,0.439,0,0,0,0,0,0,0,0
+2,serial,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,57,249,5.627,4857,20,939.346,0,0,0,0,0,0,0,0
+2,defer300,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,57,227,6.3,4855,25,0.476,13,0,13,13,0,3,3,0
+3,open,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,57,453,3.201,4747,28,0.505,0,0,0,0,0,0,0,0
+3,serial,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,58,478,2.921,4562,20,762.74,0,0,0,0,0,0,0,0
+3,defer300,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,57,464,3.065,4571,23,0.602,6,0,5,5,0,1,2,1
+4,open,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,57,412,3.546,5122,30,0.41,0,0,0,0,0,0,0,0
+4,serial,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,62,471,2.964,4837,19,756.686,0,0,0,0,0,0,0,0
+4,defer300,8,NVIDIA GeForce RTX 4070 Laptop GPU,617.42,2716,60,446,3.188,5122,23,1.01,4,0,4,4,0,3,1,0
