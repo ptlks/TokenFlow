@@ -334,6 +334,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         for (auto id : finished) retire(id,decision_ms);
         finished.clear();
         if (profile) times.decision = now_ms();
+        const auto turn=static_cast<std::uint64_t>(bus.steps.load());
         if (bus.prefix_defer_ms) {
             std::vector<PrefixJob> running;
             std::vector<PrefixCandidate> waiting;
@@ -347,7 +348,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 waiting.push_back({view(req),requests.at(req.id).prefix_wait});
             const int width=std::clamp(int(running.size()),1,config.slots);
             const PrefixDeferPolicy policy{config.slots,bus.prefix_defer_v2,
-                                           config.capacity-scheduler.used()};
+                                           config.capacity-scheduler.used(),bus.step_tokens,turn};
             auto deferred=prefix_holds(prefixes,predictor,width,running,waiting,
                                        decision_ms,bus.prefix_defer_ms,gate.limit_ms,policy);
             for (const auto& req : scheduler.waiting()) account(requests.at(req.id));
@@ -400,7 +401,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             std::array<int,8> left{};
             for (int i=0; i<width; ++i)
                 left[i]=std::max(0,active[i].prompt-requests.at(active[i].id).pos);
-            planned=plan_tokens(std::span(left).first(width),bus.step_tokens,bus.steps.load());
+            planned=plan_tokens(std::span(left).first(width),bus.step_tokens,turn);
         }
         int seq=0;
         for (auto& req : active) {
@@ -645,9 +646,13 @@ int main(int argc,char** argv) try {
     bus.step_tokens=env_int("TOKENFLOW_STEP_TOKENS",0,0,bus.batch_size);
     bus.prefix_defer_ms=env_int("TOKENFLOW_PREFIX_DEFER_MS",0,0,1000);
     bus.prefix_defer_v2=env_int("TOKENFLOW_PREFIX_DEFER_V2",0,0,1);
-    if (bus.prefix_defer_ms && (bus.prefix_limit<PrefixPool::minimum || policy!=Policy::fcfs ||
-            bus.step_tokens || (admission.mode!=Gate::off && admission.mode!=Gate::expire)))
-        throw std::invalid_argument("prefix defer requires prefix cache, FCFS, fixed chunks and off or expire");
+    if (bus.prefix_defer_ms) {
+        if (bus.step_tokens && !bus.prefix_defer_v2)
+            throw std::invalid_argument("prefix defer with TOKENFLOW_STEP_TOKENS requires TOKENFLOW_PREFIX_DEFER_V2=1");
+        if (bus.prefix_limit<PrefixPool::minimum || policy!=Policy::fcfs ||
+                (admission.mode!=Gate::off && admission.mode!=Gate::expire))
+            throw std::invalid_argument("prefix defer requires prefix cache, FCFS and off or expire");
+    }
     if (bus.chunk_tokens!=prompt_chunk && (bus.step_tokens || DispatchTrace::enabled() ||
             std::string_view(argv[4])=="adaptive-peak"))
         throw std::invalid_argument("custom chunk conflicts with shared budget, peak or dispatch replay");

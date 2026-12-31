@@ -83,6 +83,37 @@ int main() {
     check(capped.reusable(one[0],{"other",a})==0);
     check(capped.reusable(one[0],{"user",{}})==0);
     check(PrefixPool(1,0).reusable(one[0],one[0])==0);
+    {
+        PrefixPool lru(2,256);
+        const PrefixPool& view=lru;
+        const std::array inputs{Input{"new",a,11},Input{"old",b,12}};
+        const auto slots=lru.acquire(inputs,256,trim);
+        for (int i : {1,0}) {
+            held[slots[i].slot]=100;
+            lru.retire(slots[i].slot,inputs[i],256,trim);
+        }
+        const auto before=view.metrics();
+        const auto kv=held;
+        for (int i=0;i<3;++i) {
+            const auto old=view.preview(Request{inputs[1]})[0];
+            check(old.slot==slots[1].slot && old.reused==99 && old.source==12);
+        }
+        const auto& after=view.metrics();
+        check(before.lookups==after.lookups && before.hits==after.hits &&
+              before.reused==after.reused && before.evictions==after.evictions &&
+              before.fallbacks==after.fallbacks && before.idle==after.idle && held==kv);
+        // Previewing a hit must not promote the oldest slot.
+        const auto miss=view.preview(one)[0];
+        check(miss.slot==slots[1].slot && !miss.reused && !miss.source);
+        check(lru.acquire(one,256,trim)[0].slot==miss.slot);
+        try {
+            view.preview(inputs);
+            check(false);
+        } catch (const std::logic_error& error) {
+            check(std::string_view(error.what())=="no idle sequence");
+        }
+        check(view.preview(Request{inputs[0]})[0].source==11 && view.metrics().idle==100);
+    }
     for (int chunk : {31,64}) {
         PrefixPool aligned(1,1024,chunk);
         for (int n : {31,32,62,63,64,65,93,94,128,129,400,784}) {
@@ -185,16 +216,23 @@ int main() {
         for (int j=0;j<n+width;++j) {
             data[j].assign(64+rng()%64,1);
             for (int k=32;k<64;k+=8) data[j][k]=rng()%3;
-            input[j]={rng()%4 ? "one" : "two",data[j]};
+            input[j]={rng()%4 ? "one" : "two",data[j],unsigned(j+1)};
         }
         auto supply=test.acquire(std::span(input).first(n),0,trim);
         for (int j=0;j<n;++j) {
             held[supply[j].slot]=int(data[j].size());
             test.retire(supply[j].slot,input[j],1024,trim);
         }
-        auto given=test.acquire(std::span(input).subspan(n,width),32,trim);
+        const auto batch=std::span(input).subspan(n,width);
+        const auto preview=test.preview(batch);
+        auto given=test.acquire(batch,32,trim);
         int score=0;
-        for (int i=0;i<width;++i) score+=given[i].reused;
+        for (int i=0;i<width;++i) {
+            check(preview[i].slot==given[i].slot && preview[i].reused==given[i].reused &&
+                  preview[i].source==given[i].source);
+            check(given[i].source==(given[i].reused ? unsigned(given[i].slot+1) : 0u));
+            score+=given[i].reused;
+        }
         std::vector<int> perm(n);
         std::iota(perm.begin(),perm.end(),0);
         int expected=0;

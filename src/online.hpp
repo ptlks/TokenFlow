@@ -38,6 +38,10 @@ public:
     explicit Online(int budget=0, int chunk=64) : step_budget(budget), chunk_tokens(chunk) {
         if (chunk <= 0) throw std::invalid_argument("invalid prompt chunk");
     }
+    double round_ms(int width, bool prefill) const {
+        if (width<1 || width>8) throw std::invalid_argument("invalid batch width");
+        return (prefill ? mixed : decode).at(width);
+    }
     double cost(int prompt, int pos, double steps, int batch) const {
         // Conservative equal share estimate. Actual decode traffic and
         // completed short prompts can leave a larger share for this request.

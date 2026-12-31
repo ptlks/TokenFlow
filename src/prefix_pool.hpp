@@ -95,8 +95,7 @@ public:
 
     // Assign a newly admitted batch together. Maximizing total shared length
     // avoids an early short match taking the only slot useful to a later request.
-    std::array<Grant,8> acquire(std::span<const Input> in, int free, auto&& trim) {
-        if (free<0) throw std::logic_error("negative free KV");
+    std::array<Grant,8> preview(std::span<const Input> in) const {
         std::array<Grant,8> out{};
         std::array<int,8> ids{};
         int n=0;
@@ -130,13 +129,21 @@ public:
             unsigned mask=0;
             for (int r=0;r<count;++r) {
                 const int c=choice[mask];
-                out[r]={ids[c],weight[r][c]};
+                const int reused=weight[r][c];
+                out[r]={ids[c],reused,reused ? slots[ids[c]].source : 0};
                 mask|=1u<<c;
             }
         } else {
             for (int r=0;r<count;++r) out[r].slot=ids[r];
         }
-        for (int r=0;r<count;++r) {
+        return out;
+    }
+
+    std::array<Grant,8> acquire(std::span<const Input> in, int free, auto&& trim) {
+        if (free<0) throw std::logic_error("negative free KV");
+        auto out=preview(in);
+        if (in.empty()) return out;
+        for (std::size_t r=0;r<in.size();++r) {
             auto& [i,reused,source]=out[r];
             if (limit && !in[r].key.empty()) ++stats.lookups;
             if (!slots[i].prompt.empty()) {
@@ -144,8 +151,8 @@ public:
                 if (!trim(i,reused)) {
                     ++stats.fallbacks;
                     reused=0;
+                    source=0;
                 }
-                if (reused) source=slots[i].source;
                 forget(i);
             }
             slots[i].active=true;

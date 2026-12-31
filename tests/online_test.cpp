@@ -20,6 +20,24 @@ int main() {
         return false;
     };
     {
+        flow::Online rounds(64);
+        const auto& speed=rounds;
+        constexpr double mixed[]={0,25,32,40,48,56,64,72,80};
+        for (int width=1;width<=8;++width) {
+            for (bool prefill : {false,true}) {
+                const double initial=prefill ? mixed[width] : 10+2*width;
+                if (speed.round_ms(width,prefill)!=initial)
+                    throw std::runtime_error("cold round latency");
+                rounds.observe(width,prefill,100);
+                if (std::abs(speed.round_ms(width,prefill)-(0.8*initial+20))>1e-9)
+                    throw std::runtime_error("observed round latency");
+            }
+        }
+        for (int width : {-1,0,9}) for (bool prefill : {false,true})
+            if (!rejected([&] { speed.round_ms(width,prefill); }))
+                throw std::runtime_error("invalid round width accepted");
+    }
+    {
         flow::Online guarded;
         auto before = guarded.predict(64,32,0,0,1);
         for (double bad : {std::numeric_limits<double>::quiet_NaN(),

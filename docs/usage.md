@@ -162,7 +162,16 @@ Reusing decode KV can introduce small numerical differences compared with prefil
 
 ### 有界前缀等待
 
-用 `TOKENFLOW_PREFIX_DEFER_MS=300 bash tools/serve.sh 8097 fcfs` 开启，单位为毫秒，范围 `0..1000`，默认 `0` 关闭。开启后，带相同 `prompt_cache_key` 的追问若能与正在执行的前序共享前缀，可在硬截止内暂缓进入执行槽，等前序完成后直接复用其前缀。前提是已开启前缀缓存且保留上限至少 32；只支持 `fcfs`、固定分块（`TOKENFLOW_STEP_TOKENS=0`）以及排队模式 `off` 或 `expire`，不满足时启动直接报错退出。
+在已开启前缀缓存的服务上设置 `TOKENFLOW_PREFIX_DEFER_MS=300`，允许带相同 `prompt_cache_key` 的追问在截止前等待前序完成，复用其前缀。等待上限 D 的单位为毫秒，范围 `0..1000`，默认 `0` 关闭。只支持 `fcfs`、固定 KV 预留和排队模式 `off` 或 `expire`。不能与 `adaptive`、`adaptive-peak`、逐轮调度日志、`TOKENFLOW_PROFILE` 或 `TOKENFLOW_PREFILL_TEST` 同时开启。
+
+V1 和 V2 都支持固定分块（`TOKENFLOW_STEP_TOKENS=0`）。要同时启用有界等待和单轮共享预算，必须设置 `TOKENFLOW_PREFIX_DEFER_V2=1`，保留默认 `TOKENFLOW_CHUNK_TOKENS=64`，且共享预算不能低于执行槽数或高于引擎批上限。V1 与正数共享预算同时启用时，服务会拒绝启动。
+
+~~~bash
+TOKENFLOW_PREFIX_TOKENS=2048 TOKENFLOW_PREFIX_DEFER_MS=300 \
+TOKENFLOW_PREFIX_DEFER_V2=1 TOKENFLOW_STEP_TOKENS=64 bash tools/serve.sh 8097 fcfs
+~~~
+
+共享预算下，服务先为同轮候选联合预览空闲前缀，再按实际的轮转规则分别模拟立即入批和等前序完成后入批。最后一轮预填充直接产生首个采样。两种场景都统计到前序结束且追问完成首次采样，以比较原有解码流的额外停顿。任一场景需要超过 128 轮时，不据此新建等待。
 
 截止在调度轮次检查。前序若在同步批次结束后才释放追问，等待可能越过截止，超出量记在 `overrun_ms`。`/metrics` 增加 `prefix_defer_ms`、`prefix_deferred`、`prefix_defer_active`、`prefix_defer_timeout`、`prefix_defer_completed`、`prefix_defer_hits`、`prefix_defer_cancelled`、`prefix_defer_over_cap`、`prefix_defer_low_gain`、`prefix_defer_revised`。仅当开启且请求带有效会话键时，SSE 末帧 `tokenflow.prefix_defer_v1` 给出 `reason`、`defer_ms`、`overrun_ms`、`parent_hit`，有估时结果时另含 `remaining_ms`、`saving_ms`。
 

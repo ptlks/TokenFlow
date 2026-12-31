@@ -2,6 +2,7 @@
 #include "service.hpp"
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <random>
 #include <source_location>
 #include <stdexcept>
@@ -12,6 +13,222 @@ using Tokens=std::vector<std::int32_t>;
 
 static void check(bool ok, std::source_location at=std::source_location::current()) {
     if (!ok) throw std::runtime_error("prefix defer invariant at line "+std::to_string(at.line()));
+}
+
+static void test_shared_rounds() {
+    const Tokens tokens(256,1);
+    const Online speed(64);
+    const PrefixDeferPolicy policy{4,true,-1,64,0};
+    const PrefixJob parent{1,0,{"k",tokens},2,256,1};
+    const PrefixJob other{2,0,{"other",tokens},20,256,1};
+    std::array active{parent,other,other};
+    active[2].id=3;
+    PrefixJob child{5,0,{"k",std::span(tokens).first(61)},1,0,0};
+    // Three decoders leave all 61 cells for the prompt. Both final prompt
+    // rounds sample immediately, including the one-token resumed suffix.
+    auto cost=estimate_shared_prefix(speed,active,{},child,1,0,60,policy);
+    check(speed.cost(61,0,1,4)==4*48);
+    check(cost && cost->immediate_ttft_ms==48 && cost->parent_wait_ms==16);
+    check(cost->resumed_ttft_ms==40 && cost->stall_credit_ms==3*30-2*24);
+    check(active[0].produced==1 && child.pos==0 && !child.produced);
+
+    // The child finishes in round one, but another prompt keeps rounds
+    // two and three mixed until the parent retires. Count both windows
+    // through both events, even when the resulting credit is negative.
+    active[0].limit=4;
+    active[2].pos=active[2].produced=0;
+    child.input.tokens=std::span(tokens).first(129);
+    cost=estimate_shared_prefix(speed,active,{},child,1,128,64,policy);
+    check(cost && cost->immediate_ttft_ms==48 && cost->parent_wait_ms==3*40);
+    check(cost->resumed_ttft_ms==40);
+    check(cost->stall_credit_ms==(2*30+2*2*24)-(3*2*24+24));
+
+    // A preceding request competes for the odd cell. The parent retires
+    // after one round, so the resumed batch must use the NEXT turn.
+    const PrefixJob prior{4,0,{"",std::span(tokens).first(160)},2,0,0};
+    const std::array preceding{&prior,&other}; // only one preceding slot
+    const std::array one{parent};
+    child.input.tokens=std::span(tokens).first(97);
+    for (std::uint64_t turn : {0,1}) {
+        cost=estimate_shared_prefix(speed,one,preceding,child,1,0,64,{3,true,-1,65,turn});
+        check(cost && cost->parent_wait_ms==32 && cost->immediate_ttft_ms==40+2*32);
+        check(cost->resumed_ttft_ms==(turn ? 64 : 32));
+        check(cost->stall_credit_ms==24-18);
+    }
+    child.input.tokens=std::span(tokens).first(65);
+    for (std::uint64_t turn : {0,1}) {
+        cost=estimate_shared_prefix(speed,one,preceding,child,1,33,64,{3,true,-1,64,turn});
+        check(cost && cost->immediate_ttft_ms==(turn ? 40 : 40+32));
+    }
+
+    // A prefill-only parent samples and retires on the same round.
+    active[0].pos=192;
+    active[0].limit=1;
+    active[0].produced=0;
+    cost=estimate_shared_prefix(speed,std::span(active).first(1),{},child,1,0,64,policy);
+    check(cost && cost->parent_wait_ms==25 && cost->resumed_ttft_ms==25);
+    check(cost->immediate_ttft_ms==32+32+25 && cost->stall_credit_ms==0);
+}
+
+static void test_shared_competition() {
+    const Tokens tokens(193,1);
+    const Online speed(64);
+    const PrefixDeferPolicy policy{3,true,-1,64,0};
+    PrefixPool pool(3,512,64);
+    const auto trim=[](int,int) { return true; };
+    const PrefixJob prior{1,0,{"k",tokens},1,0,0};
+    const PrefixJob parent{2,0,{"k",std::span(tokens).first(129)},2,129,1};
+    const PrefixJob child{3,0,parent.input,4,0,0};
+    const std::array active{parent};
+    const auto slot=pool.acquire(std::array{prior.input},512,trim)[0].slot;
+    pool.retire(slot,{"k",tokens,42},512,trim);
+    const auto grants=pool.preview(std::array{prior.input,child.input});
+    check(grants[0].reused==192 && grants[1].reused==0 && pool.best_idle(child.input)==128);
+    PrefixWait first, second;
+    std::array queue{PrefixCandidate{prior,first},PrefixCandidate{child,second}};
+    // The first job wins the only idle prefix and has just one token left.
+    // A cold child needs three rounds at widths 3, 1, 1.
+    check(prefix_holds(pool,speed,1,active,queue,0,300,0,policy)==std::vector<Id>{3});
+    check(!first.entered && second.active() && second.parent==2 && !second.congestion_entered);
+    check(second.estimate && second.estimate->remaining_ms==32 &&
+          second.estimate->saving_ms==40+25+25-25 && second.estimate->budget_ms==300);
+    check(queue[0].job.pos==0 && pool.metrics().idle==192 && pool.metrics().lookups==1);
+    check(pool.acquire(std::array{prior.input},512,trim)[0].source==42);
+
+    // With no idle hit, only one sibling may claim the active parent.
+    first={};
+    second={};
+    queue[0].job=child;
+    queue[1].job.id=4;
+    check(prefix_holds(pool,speed,1,active,queue,0,300,0,policy)==std::vector<Id>{3});
+    check(first.active() && first.parent==2 && !second.entered && !second.estimate);
+    queue[0].job.cancelled=true;
+    check(prefix_holds(pool,speed,1,active,queue,10,300,0,policy)==std::vector<Id>{4});
+    check(first.reason==DeferReason::cancelled && second.active() && second.parent==2);
+}
+
+static void test_shared_congestion() {
+    const Tokens tokens(129,1);
+    const PrefixPool pool(5,512,64);
+    const Online speed(64);
+    const PrefixJob parent{1,0,{"k",tokens},9,129,1};
+    const PrefixJob other{2,0,{"other",tokens},20,129,1};
+    const PrefixJob child{4,0,{"k",tokens},4,0,0,false,133};
+    std::array active{parent,other,other};
+    active[2].id=3;
+    PrefixWait wait;
+    std::array queue{PrefixCandidate{child,wait}};
+    auto decide=[&](double now, int slots=4, int expire=0, int free=-1) {
+        return prefix_holds(pool,speed,3,active,queue,now,100,expire,{slots,true,free,64,0});
+    };
+    const std::vector<Id> held{4};
+    // Immediate prefill consumes 61 + 61 + 7. The parent waits eight
+    // decode rounds, then the two surviving decoders see one mixed round.
+    const auto cost=estimate_shared_prefix(speed,active,{},child,1,0,128,{4,true,-1,64});
+    check(cost && cost->immediate_ttft_ms==144 && cost->resumed_ttft_ms==40);
+    check(cost->parent_wait_ms==128 && cost->stall_credit_ms==3*3*30-2*24);
+    check(prefix_holds(pool,speed,3,active,queue,0,300,0,{5,true,-1,64}).empty());
+    check(!wait.entered && wait.reason==DeferReason::low_gain && wait.estimate);
+    check(wait.estimate->effective_saving_ms==104 && wait.estimate->budget_ms==300);
+    check(prefix_holds(pool,speed,3,active,queue,0,300,0,{4,true,-1,64})==held);
+    check(wait.estimate->effective_saving_ms==104+222 && wait.estimate->budget_ms==600);
+    wait={};
+    check(decide(0,4,0,132).empty() && !wait.entered);
+    check(decide(0,4,127).empty() && !wait.entered && wait.reason==DeferReason::over_cap);
+    check(decide(0,4,128,133)==held && wait.congestion_entered && wait.deadline_ms==128);
+    check(wait.estimate && wait.estimate->saving_ms==104 && wait.estimate->remaining_ms==128);
+    check(wait.estimate->effective_saving_ms==204 && wait.estimate->budget_ms==128);
+    check(wait.estimate->decision_width==3 && wait.estimate->decision_waiting==1 &&
+          wait.estimate->decode_jobs==3 && wait.estimate->parent_produced==1 &&
+          wait.estimate->parent_prefill_left==0);
+
+    // A profitable ordinary wait upgrades once. Dropping pressure does not
+    // renew the deadline, discard the credit or double-count entry.
+    wait={};
+    Channel bus;
+    PrefixAccounting accounting;
+    active[0].limit=2;
+    check(decide(10)==held && !wait.congestion_entered && wait.deadline_ms==100);
+    check(wait.estimate && wait.estimate->saving_ms==88 && wait.estimate->effective_saving_ms==88);
+    accounting.observe(bus,wait);
+    active[0]=parent;
+    check(decide(20)==held && wait.congestion_entered && wait.deadline_ms==210);
+    accounting.observe(bus,wait);
+    check(decide(82,5)==held && wait.estimate->budget_ms==128 && wait.deadline_ms==210);
+    check(bus.prefix_deferred==1 && bus.prefix_defer_active==1);
+    check(decide(83,5).empty() && wait.reason==DeferReason::revised && decide(84).empty());
+    accounting.observe(bus,wait);
+    check(bus.prefix_deferred==1 && bus.prefix_defer_active==0 && bus.prefix_defer_revised==1);
+
+    // No room for an immediate batch while full. A live binding survives
+    // to its deadline without being extended by a stale estimate.
+    wait={};
+    active[0].limit=2;
+    check(decide(10)==held && wait.deadline_ms==100);
+    auto full=std::array{active[0],active[1],active[2],other};
+    full[3].id=5;
+    check(prefix_holds(pool,speed,4,full,queue,80,100,0,{4,true,-1,64})==held);
+    check(!wait.congestion_entered && wait.deadline_ms==100);
+    check(prefix_holds(pool,speed,4,full,queue,100,100,0,{4,true,-1,64}).empty());
+    check(wait.reason==DeferReason::timeout && wait.defer_ms==90);
+
+    // Positive stall credit alone cannot authorize a wait when S is zero.
+    wait={};
+    active[0]=parent;
+    Online flat(64);
+    flat.observe(3,true,80); // mixed[3] == mixed[4] == 48
+    queue[0].job.input.tokens=std::span(tokens).first(61);
+    const PrefixPool unaligned(4,512);
+    check(prefix_holds(unaligned,flat,3,active,queue,0,100,0,{4,true,-1,64}).empty());
+    check(!wait.entered && wait.estimate && !wait.estimate->saving_ms && !wait.estimate->effective_saving_ms);
+}
+
+static void test_shared_limits() {
+    const Tokens tokens(256,1);
+    const Online speed(64);
+    const PrefixDeferPolicy policy{2,true,-1,64};
+    std::array active{PrefixJob{1,0,{"k",tokens},128,256,1}};
+    PrefixJob child{2,0,{"k",tokens},1,0,0};
+    auto estimate=[&](const PrefixDeferPolicy& cfg, int reuse=255) {
+        return estimate_shared_prefix(speed,active,{},child,1,0,reuse,cfg);
+    };
+    check(estimate(policy).has_value()); // 127 waiting + 1 resumed
+    active[0].limit=129;
+    check(!estimate(policy)); // one 128-round cap across BOTH deferred phases
+    active[0].limit=2;
+    check(!estimate({2,true,-1,2})); // immediate needs 129 rounds
+    check(!estimate({2,true,-1,0}) && !estimate({0,true,-1,64}) && !estimate({9,true,-1,64}));
+    check(!estimate({1,true,-1,64}) && !estimate({2,true,-1,513}) && !estimate(policy,0));
+    check(!estimate_shared_prefix(speed,active,{},child,3,0,255,policy));
+    active[0].cancelled=true;
+    check(!estimate(policy));
+    active[0].cancelled=false;
+    active[0].produced=2;
+    check(!estimate(policy));
+    active[0].produced=1;
+    child.cancelled=true;
+    check(!estimate(policy));
+    child.cancelled=false;
+    child.arrival=std::numeric_limits<double>::quiet_NaN();
+    check(!estimate(policy));
+    child.arrival=0;
+    active[0].arrival=std::numeric_limits<double>::infinity();
+    check(!estimate(policy));
+    active[0].arrival=0;
+    active[0].limit=10;
+    Online huge(64);
+    huge.observe(1,false,std::numeric_limits<double>::max());
+    check(!estimate_shared_prefix(huge,active,{},child,1,0,255,policy));
+    PrefixWait wait;
+    const std::array queue{PrefixCandidate{child,wait}};
+    const PrefixPool pool(2,512);
+    check(prefix_holds(pool,speed,1,active,queue,0,300,0,{0,true,-1,64}).empty());
+    check(prefix_holds(pool,speed,1,active,queue,0,300,0,{2,false,-1,64}).empty());
+    check(prefix_holds(pool,speed,1,active,queue,std::numeric_limits<double>::quiet_NaN(),
+                       300,0,policy).empty() && !wait.entered);
+    check(prefix_holds(pool,huge,1,active,queue,0,300,0,policy).empty() && !wait.entered);
+    active[0].limit=129;
+    check(prefix_holds(pool,speed,1,active,queue,0,300,0,policy).empty() && !wait.estimate);
 }
 
 static void test_congestion_gain() {
@@ -313,6 +530,10 @@ static void test_cancel_reason() {
 }
 
 int main() {
+    test_shared_rounds();
+    test_shared_competition();
+    test_shared_congestion();
+    test_shared_limits();
     test_congestion_gain();
     test_congestion_budget();
     test_exclusive_parent();

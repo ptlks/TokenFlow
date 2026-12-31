@@ -307,7 +307,8 @@ def run():
             state=metrics()
             assert state["slots"]==SLOTS,state
             assert state["prefix_limit"]==prefix_limit,state
-            assert state["chunk_tokens"]==state["prefix_alignment"]==CHUNK_TOKENS,state
+            assert state["chunk_tokens"]==CHUNK_TOKENS,state
+            assert state["prefix_alignment"]==(CHUNK_TOKENS if cache_on else 1),state
             assert state.get("prefix_generated") is generated,(
                 arm,state.get("prefix_generated"))
             cancel[arm]=check_cancel(cache_on)
