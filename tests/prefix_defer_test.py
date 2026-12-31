@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -203,6 +204,69 @@ def read_csv(path):
 def p95(values):
     values=sorted(values)
     return values[math.ceil(len(values)*95/100)-1]
+
+
+def strip_js_literals_and_comments(text):
+    out=[]
+    i=0
+    while i<len(text):
+        c=text[i]
+        if c in "\"'`":
+            quote=c
+            i+=1
+            out.append(" ")
+            while i<len(text):
+                if text[i]=="\\":
+                    i+=2
+                    continue
+                if text[i]==quote:
+                    i+=1
+                    break
+                i+=1
+            continue
+        if c=="/" and text[i:i+2]=="//":
+            i+=2
+            while i<len(text) and text[i] not in "\r\n":
+                i+=1
+            continue
+        if c=="/" and text[i:i+2]=="/*":
+            end=text.find("*/",i+2)
+            i=len(text) if end<0 else end+2
+            continue
+        out.append(c)
+        i+=1
+    return "".join(out)
+
+
+def js_delimiters_balanced(text):
+    pairs={")":"(","]":"[","}":"{"}
+    stack=[]
+    for c in strip_js_literals_and_comments(text):
+        if c in "([{":
+            stack.append(c)
+        elif c in ")]}":
+            if not stack or stack.pop()!=pairs[c]:
+                return False
+    return not stack
+
+
+def html_tags_balanced(html):
+    cleaned=re.sub(r"(<script\b[^>]*>).*?(</script>)",r"\1\2",html,flags=re.I|re.S)
+    cleaned=re.sub(r"(<style\b[^>]*>).*?(</style>)",r"\1\2",cleaned,flags=re.I|re.S)
+    void={"area","base","br","col","embed","hr","img","input","link","meta",
+          "param","source","track","wbr"}
+    stack=[]
+    for match in re.finditer(r"<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>",cleaned):
+        closing=match.group(1)=="/"
+        tag=match.group(2).lower()
+        if tag in void or match.group(3).rstrip().endswith("/"):
+            continue
+        if closing:
+            if not stack or stack.pop()!=tag:
+                return False
+        else:
+            stack.append(tag)
+    return not stack
 
 
 class PrefixDefer(unittest.TestCase):
@@ -446,6 +510,13 @@ class PrefixDefer(unittest.TestCase):
             self.assertIn('type="range"',page)
             self.assertIn("CSV index=",page)
 
+            # Optional output-hash agreement section is additive only.
+            out_diff=Path(tmp)/"out-diff"
+            report.render(data,out_diff,defer_ms=DEFER_MS,include_output_diff=True)
+            diff_text=(out_diff/"README.md").read_text(encoding="utf8")
+            self.assertIn("## 输出摘要一致率",diff_text)
+            self.assertIn("|`defer300` vs `open`|192/192|0/192|96/96|0/96|",diff_text)
+
     def check_rejected(self,records,pattern):
         with TemporaryDirectory() as tmp:
             src=Path(tmp)/"in"
@@ -493,6 +564,145 @@ class PrefixDefer(unittest.TestCase):
         self.assertIn("![三组追问首字 P95 与逐条 defer 提前量](prefix_defer.png)",text)
         self.assertIn("`defer300-v2` 的 114/192",text)
         self.assertIn("慢于 `open` 124.3 ms、慢于 `serial` 600.4 ms",text)
+
+    def test_dynamic_readme_wording(self):
+        rows,_,paired=report.read(ARCHIVE,defer_ms=DEFER_MS)
+        base_stats=report.summarize(rows,f"defer{DEFER_MS}")
+
+        def scenario(open_offset,serial_offset,defer_offset,serial_met,defer_met):
+            stats=deepcopy(base_stats)
+            ps=deepcopy(paired)
+            for pair in ps:
+                if pair["turns"]==5:
+                    base=500.0+pair["trial"]*100+pair["index"]
+                    pair["open_planned_ttft_ms"]=base+open_offset
+                    pair["serial_planned_ttft_ms"]=base+serial_offset
+                    pair["defer_planned_ttft_ms"]=base+defer_offset
+            serial_row=next(s for s in stats if s["trial"]=="all"
+                            and s["scope"]=="all" and s["arm"]=="serial")
+            defer_row=next(s for s in stats if s["trial"]=="all"
+                           and s["scope"]=="all" and s["arm"]==f"defer{DEFER_MS}")
+            serial_row["planned_met"]=serial_met
+            defer_row["planned_met"]=defer_met
+            return report.readme(stats,ps,DEFER_MS,True)
+
+        def no_negative_slow(text):
+            self.assertNotRegex(text,r"慢[^。\n]*-\d+(?:\.\d+)?")
+
+        # defer wins everywhere and beats serial on the SLO count.
+        win=scenario(0,100,-10,120,140)
+        no_negative_slow(win)
+        self.assertNotIn("慢于",win)
+        self.assertIn("- defer 快于 open：",win)
+        self.assertIn("- defer 快于 serial：",win)
+        self.assertIn("快于 `open` 10.0 ms、快于 `serial` 110.0 ms",win)
+        self.assertIn("`defer300-v2` 为 140/192，高于 `serial` 的 120/192",win)
+
+        # defer degrades against both controls and trails serial on SLO count.
+        lose=scenario(0,100,200,130,100)
+        no_negative_slow(lose)
+        self.assertIn("- defer 慢于 open：",lose)
+        self.assertIn("- defer 慢于 serial：",lose)
+        self.assertIn("慢于 `open` 200.0 ms、慢于 `serial` 100.0 ms",lose)
+        self.assertIn("`serial` 为 130/192，仍略高于 `defer300-v2` 的 100/192",lose)
+
+        # Equal SLO counts must not claim serial is higher.
+        tie=scenario(0,100,200,114,114)
+        no_negative_slow(tie)
+        self.assertIn("`serial` 与 `defer300-v2` 持平，均为 114/192",tie)
+        self.assertNotIn("仍略高于",tie)
+        self.assertNotIn("高于 `serial`",tie)
+
+        # Only one control degrades; the other must be reported as faster.
+        open_only=scenario(0,200,10,130,100)
+        no_negative_slow(open_only)
+        self.assertIn("慢于 `open` 10.0 ms、快于 `serial` 190.0 ms",open_only)
+        self.assertIn("- defer 快于 serial：",open_only)
+        self.assertNotIn("慢于 `serial`",open_only)
+
+        serial_only=scenario(200,0,10,130,100)
+        no_negative_slow(serial_only)
+        self.assertIn("快于 `open` 190.0 ms、慢于 `serial` 10.0 ms",serial_only)
+        self.assertIn("- defer 快于 open：",serial_only)
+        self.assertNotIn("慢于 `open`",serial_only)
+
+    def test_output_agreement_archive_and_synthetic(self):
+        rows,_,_=report.read(ARCHIVE,defer_ms=DEFER_MS)
+        agreement=report.output_agreement(rows,f"defer{DEFER_MS}")
+        expected={
+            "defer_vs_open":(134,58,63,33),
+            "defer_vs_serial":(139,53,72,24),
+            "open_vs_serial":(142,50,69,27),
+        }
+        for key,(same,different,follow_same,follow_diff) in expected.items():
+            every=agreement[key]["all"]
+            follow=agreement[key]["followup"]
+            self.assertEqual((every["total"],every["same"],every["different"]),
+                             (192,same,different))
+            self.assertEqual((follow["total"],follow["same"],follow["different"]),
+                             (96,follow_same,follow_diff))
+        progress={
+            "defer_vs_open":("58/192","33/96"),
+            "defer_vs_serial":("53/192","24/96"),
+            "open_vs_serial":("50/192","27/96"),
+        }
+        for key,(every,follow) in progress.items():
+            row=agreement[key]
+            self.assertEqual(f"{row['all']['different']}/{row['all']['total']}",every)
+            self.assertEqual(f"{row['followup']['different']}/{row['followup']['total']}",follow)
+
+        # Synthetic single-hash change is detected as exactly one new difference.
+        edited=deepcopy(rows)
+        for row in edited:
+            row["output_sha256"]="a"*64
+        clean=report.output_agreement(edited,f"defer{DEFER_MS}")
+        target=next(r for r in edited if r["trial"]==1 and r["arm"]=="serial"
+                    and r["turns"]==5)
+        target["output_sha256"]="b"*64
+        changed=report.output_agreement(edited,f"defer{DEFER_MS}")
+        for pair in ("defer_vs_serial","open_vs_serial"):
+            for scope in ("all","followup"):
+                self.assertEqual(changed[pair][scope]["different"]
+                                 -clean[pair][scope]["different"],1)
+                self.assertEqual(changed[pair][scope]["same"]
+                                 -clean[pair][scope]["same"],-1)
+        for scope in ("all","followup"):
+            self.assertEqual(changed["defer_vs_open"][scope]["different"],0)
+        self.assertEqual(changed["defer_vs_serial"]["all"]["total"],192)
+        self.assertEqual(changed["defer_vs_serial"]["followup"]["total"],96)
+
+    def test_non_hex_output_sha256_rejected(self):
+        records=build_records()
+        for bad_hash in ("g"*64,"0123456789abcdeZ"+"0"*48):
+            self.assertEqual(len(bad_hash),64)
+            bad=deepcopy(records)
+            bad[(1,"open")]["samples"][0]["output_sha256"]=bad_hash
+            self.check_rejected(bad,r"invalid output hash")
+
+    def test_monitor_html_static_integrity(self):
+        html=(ROOT/"web/monitor.html").read_text(encoding="utf8")
+        http=(ROOT/"src/http.cpp").read_text(encoding="utf8")
+        fields=(
+            "prefix_generated","step_token_budget","peak_step_tokens",
+            "peak_positions","outstanding",
+            "prefix_defer_ms","prefix_defer_v2","prefix_deferred",
+            "prefix_defer_active","prefix_defer_completed","prefix_defer_hits",
+            "prefix_defer_timeout","prefix_defer_revised","prefix_defer_cancelled",
+            "prefix_defer_over_cap","prefix_defer_low_gain",
+            "pending_frames","pending_bytes","write_overflows",
+        )
+        for field in fields:
+            self.assertIn(f'{{"{field}",',http,f"{field} missing from src/http.cpp")
+            self.assertIn(f"x.{field}",html,f"{field} is not read from /metrics")
+            self.assertIn(f'id="{field}"',html,f"{field} has no display element")
+        self.assertNotIn("http://",html)
+        self.assertNotIn("https://",html)
+        self.assertTrue(html_tags_balanced(html),"unbalanced HTML tags")
+        match=re.search(r"<script>(.*?)</script>",html,flags=re.S)
+        self.assertIsNotNone(match,"missing inline script")
+        script=match.group(1)
+        self.assertIn('"use strict";',script)
+        self.assertTrue(js_delimiters_balanced(script),"unbalanced JS delimiters")
 
 
 if __name__=="__main__":

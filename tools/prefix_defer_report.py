@@ -27,6 +27,7 @@ DEFER_REASONS=("none","batch","over_cap","low_gain","revised","timeout","complet
 DEFER_COUNTERS=("prefix_deferred","prefix_defer_timeout","prefix_defer_completed",
                 "prefix_defer_hits","prefix_defer_cancelled","prefix_defer_over_cap",
                 "prefix_defer_low_gain","prefix_defer_revised")
+HEX="0123456789abcdef"
 
 
 def require(ok,message):
@@ -73,6 +74,10 @@ def is_number(value):
     return type(value) in (int,float) and math.isfinite(value)
 
 
+def is_sha256(value):
+    return isinstance(value,str) and len(value)==64 and all(c in HEX for c in value)
+
+
 def timing(sample):
     t=sample.get("timing_v1")
     require(isinstance(t,dict),"missing timing_v1")
@@ -112,8 +117,7 @@ def check_completion(s):
     require(type(s.get("prompt")) is int and s["prompt"]>0,"invalid prompt length")
     require(type(s.get("tokens")) is int and 2<=s["tokens"]<=LIMIT,"invalid output length")
     require(s.get("finish")==("length" if s["tokens"]==LIMIT else "stop"),"invalid finish reason")
-    require(isinstance(s.get("output_sha256"),str) and len(s["output_sha256"])==64,
-            "invalid output hash")
+    require(is_sha256(s.get("output_sha256")),"invalid output hash")
     require(all(is_number(s.get(k)) and s[k]>=0 for k in
                 ("lag_ms","ttft_ms","wait_ms","e2e_ms","service_ms","tpot_ms")),
             "invalid client timing")
@@ -257,6 +261,7 @@ def read(source,*,defer_ms=300,verify_data=False):
                 arm_rows.append(dict(
                     trial=trial,arm=arm,index=i,session=session,turns=turns,group=n,
                     id=s["id"],lang=s["lang"],prompt=s["prompt"],output=s["tokens"],
+                    output_sha256=s["output_sha256"],
                     planned_ms=planned_ms,sent_ms=sent_ms,lag_ms=lag,held_ms=held,
                     send_overhead_ms=extra,ttft_ms=s["ttft_ms"],tpot_ms=s["tpot_ms"],
                     wait_ms=s["wait_ms"],service_ms=s["service_ms"],e2e_ms=s["e2e_ms"],
@@ -407,6 +412,49 @@ def summarize(rows,defer_arm):
     return stats
 
 
+def output_agreement(runs,defer_arm=None):
+    """Count matching and differing output SHA256 hashes for paired runs.
+
+    ``runs`` is an iterable of row dictionaries with ``trial``, ``arm``,
+    ``index``, ``turns`` and ``output_sha256`` keys (as returned by
+    :func:`read`).  Results are grouped by comparison and by scope
+    (``all`` requests and ``followup`` requests only).
+    """
+    arms={}
+    for row in runs:
+        arm=row.get("arm")
+        require(isinstance(arm,str) and arm,"invalid arm")
+        require(is_sha256(row.get("output_sha256")),"invalid output hash")
+        key=(row.get("trial"),row.get("index"))
+        bucket=arms.setdefault(arm,{})
+        require(key not in bucket,"duplicate output row")
+        bucket[key]=row
+    if defer_arm is None:
+        deferred=sorted(a for a in arms if a.startswith("defer"))
+        require(len(deferred)==1,"cannot infer defer arm")
+        defer_arm=deferred[0]
+    require(defer_arm in arms,"missing defer arm")
+    result={}
+    for label,left,right in (("defer_vs_open",defer_arm,"open"),
+                             ("defer_vs_serial",defer_arm,"serial"),
+                             ("open_vs_serial","open","serial")):
+        require(left in arms and right in arms,f"missing arm for {label}")
+        left_rows,right_rows=arms[left],arms[right]
+        require(left_rows.keys()==right_rows.keys(),f"unpaired output rows: {label}")
+        result[label]={}
+        for scope in ("all","followup"):
+            keys=[key for key in sorted(left_rows)
+                  if scope=="all" or left_rows[key].get("turns")==5]
+            for key in keys:
+                require(left_rows[key].get("turns")==right_rows[key].get("turns"),
+                        f"unpaired request turns: {label}")
+            total=len(keys)
+            same=sum(left_rows[key]["output_sha256"]==right_rows[key]["output_sha256"]
+                     for key in keys)
+            result[label][scope]=dict(total=total,same=same,different=total-same)
+    return result
+
+
 def rounded(row):
     return {k:round(v,3) if isinstance(v,float) else v for k,v in row.items()}
 
@@ -418,7 +466,7 @@ def write_csv(path,rows):
         writer.writerows(map(rounded,rows))
 
 
-def readme(stats,paired,defer_ms,prefix_defer_v2=False):
+def readme(stats,paired,defer_ms,prefix_defer_v2=False,output_diff=None):
     arms=("open","serial",f"defer{defer_ms}")
     by_stat={(s["trial"],s["scope"],s["arm"]):s for s in stats}
     if prefix_defer_v2:
@@ -461,19 +509,33 @@ def readme(stats,paired,defer_ms,prefix_defer_v2=False):
         lines.append(
             f"|{index}|{p['session']}|{p['turns']}|{cell('open')}|{cell('serial')}|{cell('defer')}"
             f"|{p['defer_reason']}|{p['defer_ms']:.1f}|{p['overrun_ms']:.1f}|{p['parent_hit']}|")
-    lines.extend(["","## 反例：defer 慢于对照的最差追问",""])
     follow=[p for p in paired if p["turns"]==5]
+    worst_by_arm={}
     for label,key,shown in (("open","open_planned_ttft_ms","open"),
                             ("serial","serial_planned_ttft_ms","serial")):
         worst=max(follow,key=lambda p:p["defer_planned_ttft_ms"]-p[key])
         delta=worst["defer_planned_ttft_ms"]-worst[key]
+        worst_by_arm[shown]=(worst,key,delta)
+    degraded=any(delta>1e-9 for _,_,delta in worst_by_arm.values())
+    heading=("## 反例：defer 慢于对照的最差追问" if degraded
+             else "## defer 与对照的最差追问（无正退化）")
+    lines.extend(["",heading,""])
+    for shown,(worst,key,delta) in worst_by_arm.items():
         if delta>1e-9:
             lines.append(
                 f"- defer 慢于 {shown}：第 {worst['trial']} 轮 index={worst['index']}，"
                 f"session={worst['session']}，{worst['defer_planned_ttft_ms']:.1f} ms "
                 f"对 {worst[key]:.1f} ms，慢 {delta:.1f} ms。")
+        elif delta<-1e-9:
+            lines.append(
+                f"- defer 快于 {shown}：第 {worst['trial']} 轮 index={worst['index']}，"
+                f"session={worst['session']}，{worst['defer_planned_ttft_ms']:.1f} ms "
+                f"对 {worst[key]:.1f} ms，快 {abs(delta):.1f} ms。")
         else:
-            lines.append(f"- defer 慢于 {shown}：无（最差差值 {delta:.1f} ms）。")
+            lines.append(
+                f"- defer 与 {shown} 持平：第 {worst['trial']} 轮 index={worst['index']}，"
+                f"session={worst['session']}，{worst['defer_planned_ttft_ms']:.1f} ms "
+                f"对 {worst[key]:.1f} ms，最差差值 0.0 ms。")
     if prefix_defer_v2:
         worst=max(follow,key=lambda p:max(
             p["defer_planned_ttft_ms"]-p["open_planned_ttft_ms"],
@@ -483,15 +545,45 @@ def readme(stats,paired,defer_ms,prefix_defer_v2=False):
         n=by_stat[("all","all",arms[2])]["n"]
         serial_met=by_stat[("all","all","serial")]["planned_met"]
         defer_met=by_stat[("all","all",arms[2])]["planned_met"]
-        lines.extend(["",
-            f"拥塞感知有界等待扩大了可等待的窗口，但并不总是更快："
-            f"第 {worst['trial']} 轮 `index={worst['index']}` 慢于 `open` "
-            f"{slow_open:.1f} ms、慢于 `serial` {slow_serial:.1f} ms。"
-            f"全体 {n} 条达标数中，`serial` 为 {serial_met}/{n}，仍略高于 "
-            f"`defer{defer_ms}-v2` 的 {defer_met}/{n}。"])
+        def direction(arm,delta):
+            if delta>1e-9:
+                return f"慢于 `{arm}` {delta:.1f} ms"
+            if delta<-1e-9:
+                return f"快于 `{arm}` {abs(delta):.1f} ms"
+            return f"持平 `{arm}`"
+        if slow_open>1e-9 or slow_serial>1e-9:
+            lead="拥塞感知有界等待扩大了可等待的窗口，但并不总是更快："
+        else:
+            lead="拥塞感知有界等待扩大了可等待的窗口，本次配对中最差追问快于或持平对照："
+        compare=(f"第 {worst['trial']} 轮 `index={worst['index']}` "
+                 f"{direction('open',slow_open)}、{direction('serial',slow_serial)}。")
+        if serial_met>defer_met:
+            met_text=(f"全体 {n} 条达标数中，`serial` 为 {serial_met}/{n}，仍略高于 "
+                      f"`defer{defer_ms}-v2` 的 {defer_met}/{n}。")
+        elif serial_met==defer_met:
+            met_text=(f"全体 {n} 条达标数中，`serial` 与 `defer{defer_ms}-v2` 持平，"
+                      f"均为 {serial_met}/{n}。")
+        else:
+            met_text=(f"全体 {n} 条达标数中，`defer{defer_ms}-v2` 为 {defer_met}/{n}，"
+                      f"高于 `serial` 的 {serial_met}/{n}。")
+        lines.extend(["",lead+compare+met_text])
     lines.extend(["","`planned_ttft_ms = lag_ms + ttft_ms`，含等待与发送偏移；"
                   "`planned_met` 要求从计划时刻起首字不超过 500 ms 且每 token 时间不超过 25 ms。"
                   "逐条数值见 `paired.csv`，运行条件与完整 defer 计数器见 `conditions.csv`。",""])
+    if output_diff is not None:
+        lines.extend(["## 输出摘要一致率（`output_sha256`）","",
+                      "|对照|一致（全部）|差异（全部）|一致（仅追问）|差异（仅追问）|",
+                      "|---|---:|---:|---:|---:|"])
+        for key,label in (("defer_vs_open",f"`{arms[2]}` vs `open`"),
+                          ("defer_vs_serial",f"`{arms[2]}` vs `serial`"),
+                          ("open_vs_serial","`open` vs `serial`")):
+            every=output_diff[key]["all"]
+            followup=output_diff[key]["followup"]
+            lines.append(f"|{label}|{every['same']}/{every['total']}|"
+                         f"{every['different']}/{every['total']}|"
+                         f"{followup['same']}/{followup['total']}|"
+                         f"{followup['different']}/{followup['total']}|")
+        lines.extend(["","输出摘要一致表示生成文本逐字节相同；差异反映采样或调度时序不同。",""])
     if prefix_defer_v2:
         lines.extend(["## 复算和绘图","",
             "离线复算只需 Python 3.11+ 标准库；绘图另需 "
@@ -542,7 +634,7 @@ def render_page(rows,paired,defer_ms,out):
     (out/"index.html").write_text(page,encoding="utf8",newline="\n")
 
 
-def render(data,out,*,defer_ms=None):
+def render(data,out,*,defer_ms=None,include_output_diff=False):
     rows,conditions,paired=data
     if defer_ms is None:
         arms=sorted({r["arm"] for r in rows})
@@ -552,11 +644,12 @@ def render(data,out,*,defer_ms=None):
     defer_arm=f"defer{defer_ms}"
     stats=summarize(rows,defer_arm)
     prefix_defer_v2=bool(rows and rows[0].get("prefix_defer_v2"))
+    output_diff=output_agreement(rows,defer_arm) if include_output_diff else None
     out.mkdir(parents=True,exist_ok=True)
     write_csv(out/"summary.csv",stats)
     write_csv(out/"paired.csv",paired)
     write_csv(out/"conditions.csv",conditions)
-    (out/"README.md").write_text(readme(stats,paired,defer_ms,prefix_defer_v2),
+    (out/"README.md").write_text(readme(stats,paired,defer_ms,prefix_defer_v2,output_diff),
                                   encoding="utf8",newline="\n")
     render_page(rows,paired,defer_ms,out)
     return stats
@@ -569,10 +662,13 @@ if __name__=="__main__":
     cli.add_argument("--defer-ms",type=int,default=300)
     cli.add_argument("--verify-data",action="store_true",
                      help="verify source IDs and tokenization with local OASST1/tokenizer")
+    cli.add_argument("--include-output-diff",action="store_true",
+                     help="include output_sha256 agreement statistics in README")
     args=cli.parse_args()
     try:
         data=read(args.source,defer_ms=args.defer_ms,verify_data=args.verify_data)
-        stats=render(data,args.output,defer_ms=args.defer_ms)
+        stats=render(data,args.output,defer_ms=args.defer_ms,
+                     include_output_diff=args.include_output_diff)
     except ValueError as error:
         cli.exit(1,f"prefix_defer_report: {error}\n")
     for arm in ("open","serial",f"defer{args.defer_ms}"):

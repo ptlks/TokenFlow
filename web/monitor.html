@@ -5,7 +5,7 @@
 <meta name="color-scheme" content="light">
 <title>TokenFlow · 实时监控</title>
 <style>
-:root{--ink:#1c2b35;--gray:#54636f;--edge:#d9e2e3;--green:#00765d;--blue:#3255a2;--pale:#b7c9f0}
+:root{--ink:#1c2b35;--gray:#54636f;--edge:#d9e2e3;--green:#00765d;--blue:#3255a2;--pale:#b7c9f0;--warn:#ac492f}
 *{box-sizing:border-box}
 body{margin:0;background:#f5f7f7;color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
 main{width:min(1080px,94%);margin:26px auto 42px}
@@ -16,7 +16,7 @@ h1,h2{margin:0}h1{font-size:clamp(26px,4vw,34px);font-weight:650;margin:20px 0 1
 h2{font-size:17px}
 #status{display:inline-flex;align-items:center;gap:7px;font-size:14px}
 #status::before{content:"";width:9px;height:9px;border-radius:50%;background:currentColor}
-.online,.green{color:var(--green)}.offline{color:#ac492f}.blue{color:var(--blue)}
+.online,.green{color:var(--green)}.offline,.alert{color:var(--warn)}.blue{color:var(--blue)}
 small,p,footer{color:var(--gray);font-size:13px}p{margin:10px 0 0}
 .grid,.tiles{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}
 .tiles{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
@@ -37,13 +37,24 @@ dl{margin:12px 0 0}
 dl div{display:flex;justify-content:space-between;gap:6px;border-bottom:1px solid #edf0f1;padding:7px 0}
 dl div:last-child{border:0}
 dt{color:var(--gray)}dd{margin:0;font-weight:600}
+dl.cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 20px}
+dl.cols div{min-width:0}
+.alert dd{font-weight:750}
+.badge{display:inline-flex;align-items:center;background:var(--warn);color:#fff;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:650}
+details.fold>summary{cursor:pointer;list-style:none}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary .row{width:100%}
+details.fold>summary h2::after{content:" ▸";color:var(--gray);font-size:12px;font-weight:400}
+details.fold[open]>summary h2::after{content:" ▾"}
+#deferPanel.on{border-color:var(--green);background:#f4faf7}
+#deferOff{margin:8px 0 0}
 button{background:white;color:var(--ink);padding:6px 12px;font:inherit;border-radius:6px;border:1px solid var(--edge);cursor:pointer}
 button:hover{border-color:var(--blue)}
 a{color:var(--blue)}
-@media(max-width:770px){.grid{display:block}.tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}.tiles .panel{margin-bottom:0}.panel{padding:15px;margin-bottom:12px}main{margin-top:14px}.tiles strong{font-size:23px}}
+@media(max-width:770px){.grid{display:block}.tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}.tiles .panel{margin-bottom:0}.panel{padding:15px;margin-bottom:12px}main{margin-top:14px}.tiles strong{font-size:23px}dl.cols{grid-template-columns:1fr}}
 </style>
 <main>
-<header><strong>TokenFlow <span class="green">/</span> <span id="policy">本机服务</span></strong><div class="row"><span id="status" role="status">正在连接</span><button id="pause">暂停刷新</button></div></header>
+<header><strong>TokenFlow <span class="green">/</span> <span id="policy">本机服务</span></strong><div class="row"><span id="writeAlert" class="badge" hidden>写背压溢出</span><span id="status" role="status">正在连接</span><button id="pause">暂停刷新</button></div></header>
 <div class="row"><h1>推理服务</h1><span id="gate"></span></div>
 <div class="tiles">
 <div class="panel"><small>正在执行 / 总槽位</small><strong id="active">—</strong></div>
@@ -70,6 +81,7 @@ a{color:var(--blue)}
 <div id="cacheRow" hidden><dt class="green">空闲前缀，可回收</dt><dd id="idle">—</dd></div>
 <div><dt>未占用</dt><dd id="free">—</dd></div>
 <div><dt>历史最高预留</dt><dd id="peak_reserved">—</dd></div>
+<div><dt>历史最高实际位置</dt><dd id="peak_positions">—</dd></div>
 </dl>
 <p>按序列逻辑位置计数。浅色斜纹代表预留后还没用到的位置。</p>
 <div id="cachePanel" hidden>
@@ -78,6 +90,9 @@ a{color:var(--blue)}
 <div><dt>命中 / 有会话键的请求</dt><dd id="prefixHits"></dd></div>
 <div><dt>累计跳过的输入 token</dt><dd id="reused"></dd></div>
 <div><dt>淘汰 / 裁剪失败回退</dt><dd id="evictions"></dd></div>
+<div><dt>回答 KV 延续</dt><dd id="prefix_generated">—</dd></div>
+<div><dt>步进 token 预算上限</dt><dd id="step_token_budget">—</dd></div>
+<div><dt>步进 token 实测峰值</dt><dd id="peak_step_tokens">—</dd></div>
 </dl>
 <p>绿色部分只使用空闲预算。新请求需要空间时可以回收。</p>
 </div>
@@ -99,10 +114,34 @@ a{color:var(--blue)}
 <div><dt>其中由 KV 不足触发的回填</dt><dd id="bypasses">—</dd></div>
 <div><dt>拒绝 / 取消</dt><dd id="failures">—</dd></div>
 <div><dt>已生成 token</dt><dd id="tokens">—</dd></div>
+<div><dt>未完成请求（含执行）</dt><dd id="outstanding">—</dd></div>
+<div><dt>待写帧</dt><dd id="pending_frames">—</dd></div>
+<div><dt>待写字节</dt><dd id="pending_bytes">—</dd></div>
+<div id="writeRow"><dt>写溢出</dt><dd id="write_overflows">—</dd></div>
 </dl>
 <p id="skips"></p>
 </section>
 </div>
+<details class="panel fold" id="deferPanel">
+<summary><span class="row"><h2>有界前缀等待 · Prefix Defer</h2><small id="deferState">关闭</small></span></summary>
+<div id="deferBody" hidden>
+<dl class="cols">
+<div><dt>基础预算</dt><dd id="prefix_defer_ms">—</dd></div>
+<div><dt>模式</dt><dd id="prefix_defer_v2">—</dd></div>
+<div><dt>累计等待</dt><dd id="prefix_deferred">—</dd></div>
+<div><dt>当前等待中</dt><dd id="prefix_defer_active">—</dd></div>
+<div><dt>前序完成释放</dt><dd id="prefix_defer_completed">—</dd></div>
+<div><dt>实际父前缀命中</dt><dd id="prefix_defer_hits">—</dd></div>
+<div><dt>超时</dt><dd id="prefix_defer_timeout">—</dd></div>
+<div><dt>估时修正释放</dt><dd id="prefix_defer_revised">—</dd></div>
+<div><dt>取消</dt><dd id="prefix_defer_cancelled">—</dd></div>
+<div><dt>超预算拒绝</dt><dd id="prefix_defer_over_cap">—</dd></div>
+<div><dt>低收益拒绝</dt><dd id="prefix_defer_low_gain">—</dd></div>
+</dl>
+<p>等待只发生在前缀可复用时；超预算或低收益的请求会立即放行。</p>
+</div>
+<p id="deferOff">未开启有界前缀等待。</p>
+</details>
 <section class="panel" id="rejections">
 <div class="row"><h2>拒绝原因</h2><small>按请求计数 · 自启动起累计</small></div>
 <div class="tiles">
@@ -118,59 +157,111 @@ a{color:var(--blue)}
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-const put=(id,value)=>{$(id).textContent=value};
-let samples=[],paused=false,timer=null,pending=false;
+const isNum=v=>typeof v==="number"&&Number.isFinite(v);
+const num=(v,fallback=0)=>isNum(v)?v:fallback;
+const put=(id,value)=>{const el=$(id);if(el)el.textContent=value};
+const fmtCount=v=>isNum(v)?String(v):"—";
+const fmtMs=v=>isNum(v)?v.toFixed(1)+" ms":"—";
+const fmtBudget=v=>isNum(v)?v+" ms":"—";
+const pct=(value,total)=>total>0?Math.max(0,Math.min(100,100*value/total))+"%":"0%";
+const onOff=v=>v===true?"开启":v===false?"关闭":"—";
+let samples=[],paused=false,timer=null,pending=false,deferOpened=false;
 function status(message,online){
   put("status",message);
   $("status").className=online?"online":"offline";
 }
 function draw(x){
+  const uptime=num(x.uptime_ms,0);
   const last=samples.at(-1);
-  if(last && (x.uptime_ms<=last.uptime_ms || x.uptime_ms-last.uptime_ms>4000 ||
-              x.tokens<last.tokens || x.policy!==last.policy))samples=[];
+  if(last && (uptime<=last.uptime_ms || uptime-last.uptime_ms>4000 ||
+              num(x.tokens,0)<last.tokens || x.policy!==last.policy))samples=[];
   const prev=samples.at(-1);
-  put("rate",prev?((x.tokens-prev.tokens)*1000/(x.uptime_ms-prev.uptime_ms)).toFixed(1):"—");
-  samples.push(x);
-  samples=samples.filter(s=>x.uptime_ms-s.uptime_ms<=60000);
-  const ceiling=Math.max(x.slots,...samples.map(s=>Math.ceil(s.queued/4)*4));
+  const rateOk=prev && isNum(x.tokens) && x.uptime_ms>prev.uptime_ms;
+  put("rate",rateOk?((x.tokens-prev.tokens)*1000/(x.uptime_ms-prev.uptime_ms)).toFixed(1):"—");
+  samples.push({uptime_ms:uptime,tokens:num(x.tokens,0),queued:num(x.queued,0),
+                active:num(x.active,0),policy:x.policy});
+  samples=samples.filter(s=>uptime-s.uptime_ms<=60000);
+  const ceiling=Math.max(1,num(x.slots,1),...samples.map(s=>Math.ceil(s.queued/4)*4));
   function path(key){
-    return samples.map(s=>[580*(1-(x.uptime_ms-s.uptime_ms)/60000),160*(1-s[key]/ceiling)].join(",")).join(" ");
+    return samples.map(s=>[580*(1-(uptime-s.uptime_ms)/60000),160*(1-s[key]/ceiling)].join(",")).join(" ");
   }
   $("waiting").setAttribute("points",path("queued"));
   $("running").setAttribute("points",path("active"));
   put("ceiling",ceiling+" 条");
-  put("peak","并发峰值 "+x.peak);
-  put("policy",x.policy);
+  put("peak","并发峰值 "+fmtCount(x.peak));
+  put("policy",typeof x.policy==="string"?x.policy:"本机服务");
   const mode={off:"不限制排队时间",expire:"到期拒绝",predict:"预测准入 + 到期拒绝",shadow:"只记录预测，到期拒绝",
     "risk-shadow":"记录 32 次试排，到期拒绝",consensus:"预测超时且至少 24/32 次试排超时才提前拒绝"};
-  put("gate",mode[x.admission]+(x.max_queue_ms?" · 排队上限 "+x.max_queue_ms+" ms":""));
-  for(const k of ["queue_full","queue_predicted","queue_expired"])put(k,x[k]);
-  put("invalid",Math.max(0,x.rejected-x.queue_full-x.queue_predicted-x.queue_expired));
+  const gate=typeof x.admission==="string"&&mode[x.admission]?mode[x.admission]:"—";
+  put("gate",gate+(isNum(x.max_queue_ms)&&x.max_queue_ms?" · 排队上限 "+x.max_queue_ms+" ms":""));
+  for(const k of ["queue_full","queue_predicted","queue_expired"])put(k,fmtCount(x[k]));
+  put("invalid",isNum(x.rejected)?Math.max(0,x.rejected-num(x.queue_full)-num(x.queue_predicted)-num(x.queue_expired)):"—");
   put("gateNote",x.max_queue_ms?"限时只约束等待执行的时间。已经开始的任务会继续生成。":
       "最多接收 32 条未完成请求，包括正在执行的请求。");
-  put("active",x.active+" / "+x.slots);
-  put("budget","预算 "+x.kv_budget);
-  const idle=x.idle_prefix_tokens||0;
-  put("free",x.kv_budget-x.reserved-idle);
+  put("active",fmtCount(x.active)+" / "+fmtCount(x.slots));
+  put("budget","预算 "+(isNum(x.kv_budget)?x.kv_budget:"—"));
+  const budget=num(x.kv_budget,0);
+  const idle=num(x.idle_prefix_tokens,0);
+  const reserved=num(x.reserved,0);
+  put("free",isNum(x.kv_budget)?x.kv_budget-reserved-idle:"—");
   $("cachePanel").hidden=$("cacheRow").hidden=!x.prefix_limit;
-  $("idleBar").style.left=100*x.reserved/x.kv_budget+"%";
-  $("idleBar").style.width=100*idle/x.kv_budget+"%";
+  $("idleBar").style.left=pct(reserved,budget);
+  $("idleBar").style.width=pct(idle,budget);
+  put("peak_positions",fmtCount(x.peak_positions));
+  put("outstanding",fmtCount(x.outstanding));
+  put("prefix_generated",onOff(x.prefix_generated));
+  put("step_token_budget",fmtCount(x.step_token_budget));
+  put("peak_step_tokens",fmtCount(x.peak_step_tokens));
   if(x.prefix_limit){
     put("idle",idle+" / "+x.prefix_limit);
-    put("prefixHits",x.prefix_hits+" / "+x.prefix_lookups);
-    put("prefixPolicy",x.prefix_slots+" 个序列 · 对齐 "+x.prefix_alignment);
-    put("reused",x.reused_prompt_tokens);
-    put("evictions",x.prefix_evictions+" / "+x.prefix_fallbacks);
+    put("prefixHits",fmtCount(x.prefix_hits)+" / "+fmtCount(x.prefix_lookups));
+    put("prefixPolicy",fmtCount(x.prefix_slots)+" 个序列 · 对齐 "+fmtCount(x.prefix_alignment));
+    put("reused",fmtCount(x.reused_prompt_tokens));
+    put("evictions",fmtCount(x.prefix_evictions)+" / "+fmtCount(x.prefix_fallbacks));
   }
-  $("reserveBar").style.width=100*x.reserved/x.kv_budget+"%";
-  $("usedBar").style.width=100*x.positions/x.kv_budget+"%";
-  for(const k of ["queued","completed","positions","reserved","peak_reserved","reorders","bypasses","tokens"])put(k,x[k]);
-  put("failures",x.rejected+" / "+x.cancelled);
-  const r=x.recent;
-  put("window",r.count?"最近 "+r.count+" 条":"尚无样本");
-  put("skips",r.count?"最近 "+r.count+" 条里，一条请求最多被超过 "+r.max_skips+" 次。":"暂无已完成请求。");
-  for(const k of ["wait_p95_ms","first_token_p95_ms","service_p95_ms","tpot_p95_ms"])
-    put(k,r[k]===null?"—":r[k].toFixed(1)+" ms");
+  $("reserveBar").style.width=pct(reserved,budget);
+  $("usedBar").style.width=pct(num(x.positions,0),budget);
+  put("positions",fmtCount(x.positions));
+  put("reserved",fmtCount(x.reserved));
+  put("peak_reserved",fmtCount(x.peak_reserved));
+  for(const k of ["queued","completed","reorders","bypasses","tokens"])put(k,fmtCount(x[k]));
+  put("failures",fmtCount(x.rejected)+" / "+fmtCount(x.cancelled));
+  put("pending_frames",fmtCount(x.pending_frames));
+  put("pending_bytes",fmtCount(x.pending_bytes));
+  put("write_overflows",fmtCount(x.write_overflows));
+  const overflowing=num(x.write_overflows,0)>0;
+  $("writeRow").classList.toggle("alert",overflowing);
+  $("writeAlert").hidden=!overflowing;
+  const deferEnabled=num(x.prefix_defer_ms,0)>0||num(x.prefix_deferred,0)>0;
+  const deferPanel=$("deferPanel");
+  deferPanel.classList.toggle("on",deferEnabled);
+  $("deferBody").hidden=!deferEnabled;
+  $("deferOff").hidden=deferEnabled;
+  if(deferEnabled){
+    if(!deferOpened){deferPanel.open=true;deferOpened=true;}
+    const deferMode=x.prefix_defer_v2===true?"V2 拥塞感知":x.prefix_defer_v2===false?"V1 基础":"模式 —";
+    const active=num(x.prefix_defer_active,0);
+    put("deferState",deferMode+" · "+fmtBudget(x.prefix_defer_ms)+(active>0?" · 等待中 "+active:""));
+    put("prefix_defer_ms",fmtBudget(x.prefix_defer_ms));
+    put("prefix_defer_v2",x.prefix_defer_v2===true?"V2（拥塞感知）":x.prefix_defer_v2===false?"V1（基础）":"—");
+    put("prefix_deferred",fmtCount(x.prefix_deferred));
+    put("prefix_defer_active",fmtCount(x.prefix_defer_active));
+    put("prefix_defer_completed",fmtCount(x.prefix_defer_completed));
+    put("prefix_defer_hits",fmtCount(x.prefix_defer_hits));
+    put("prefix_defer_timeout",fmtCount(x.prefix_defer_timeout));
+    put("prefix_defer_revised",fmtCount(x.prefix_defer_revised));
+    put("prefix_defer_cancelled",fmtCount(x.prefix_defer_cancelled));
+    put("prefix_defer_over_cap",fmtCount(x.prefix_defer_over_cap));
+    put("prefix_defer_low_gain",fmtCount(x.prefix_defer_low_gain));
+  }else{
+    put("deferState","关闭");
+    if(deferPanel.open)deferPanel.open=false;
+  }
+  const r=x.recent||{};
+  const count=isNum(r.count)?r.count:0;
+  put("window",count>0?"最近 "+count+" 条":"尚无样本");
+  put("skips",count>0?"最近 "+count+" 条里，一条请求最多被超过 "+fmtCount(r.max_skips)+" 次。":"暂无已完成请求。");
+  for(const k of ["wait_p95_ms","first_token_p95_ms","service_p95_ms","tpot_p95_ms"])put(k,fmtMs(r[k]));
   put("updated","更新于 "+new Date().toLocaleTimeString()+" · 每秒采样 · 只在当前页面保留曲线");
   status("已连接",true);
 }
