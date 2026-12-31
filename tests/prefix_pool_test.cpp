@@ -21,6 +21,12 @@ int main() {
     Tokens a(100,1), b=a;
     b[61]=2;
     const Request one={Input{"user",a}};
+    const PrefixPool capped(1,70,31);
+    check(capped.reusable(one[0],one[0])==62);
+    check(capped.reusable(one[0],{"user",b})==0);
+    check(capped.reusable(one[0],{"other",a})==0);
+    check(capped.reusable(one[0],{"user",{}})==0);
+    check(PrefixPool(1,0).reusable(one[0],one[0])==0);
     for (int chunk : {31,64}) {
         PrefixPool aligned(1,1024,chunk);
         for (int n : {31,32,62,63,64,65,93,94,128,129,400,784}) {
@@ -37,9 +43,17 @@ int main() {
     PrefixPool pool(2,200);
     int id=pool.acquire(one,200,trim)[0].slot;
     held[id]=110;
-    pool.retire(id,one[0],200,trim);
+    pool.retire(id,{"user",a,42},200,trim);
     check(held[id]==100 && pool.metrics().idle==100);
+    for (int i=0;i<3;++i) {
+        check(pool.best_idle(one[0])==99 && pool.best_idle({"user",b})==61);
+        check(pool.best_idle({"other",a})==0 && pool.best_idle({"",a})==0);
+    }
+    const auto& stats=pool.metrics();
+    check(stats.lookups==1 && !stats.hits && !stats.reused && !stats.evictions &&
+          !stats.fallbacks && stats.idle==100 && held[id]==100);
     auto hit=pool.acquire(one,200,trim)[0];
+    check(hit.source==42 && pool.best_idle(one[0])==0);
     check(hit.slot==id && hit.reused==99 && held[id]==99 && pool.metrics().idle==0);
     held[id]=110;
     pool.retire(id,one[0],200,trim);
@@ -49,7 +63,7 @@ int main() {
     pool.retire(miss.slot,{},200,trim);
     const Request variant={Input{"user",b}};
     hit=pool.acquire(variant,0,trim)[0];
-    check(hit.slot==id && hit.reused==61);
+    check(hit.slot==id && hit.reused==61 && !hit.source);
     // Cancellation after a hit must discard every position.
     pool.retire(hit.slot,{},200,trim);
     check(held[id]==0 && pool.metrics().idle==0);
@@ -66,10 +80,12 @@ int main() {
     auto start=pool.acquire(both,0,trim);
     for (int i=0;i<2;++i) {
         held[start[i].slot]=100;
-        pool.retire(start[i].slot,both[i],200,trim);
+        pool.retire(start[i].slot,{both[i].key,both[i].tokens,10u+unsigned(i)},200,trim);
     }
+    check(pool.best_idle(one[0])==99 && pool.best_idle(variant[0])==99);
     auto opt=pool.acquire(std::array<Input,2>{Input{"user",c},one[0]},0,trim);
     check(opt[0].reused==60 && opt[1].reused==99);
+    check(opt[0].source==11 && opt[1].source==10);
     for (int i=0;i<2;++i) {
         held[opt[i].slot]=100;
         pool.retire(opt[i].slot,both[i],200,trim);
@@ -78,10 +94,12 @@ int main() {
     hit=pool.acquire(one,0,trim)[0];
     check(hit.reused==99 && pool.metrics().idle==0 && held[1-hit.slot]==0);
     held[hit.slot]=100;
-    pool.retire(hit.slot,one[0],65,trim);
+    pool.retire(hit.slot,{"user",a,77},65,trim);
     check(pool.metrics().idle==65);
     auto failure=[&](int i,int) {held[i]=0;return false;};
-    check(pool.acquire(one,0,failure)[0].reused==0);
+    check(pool.best_idle(one[0])==65);
+    auto fallback=pool.acquire(one,0,failure)[0];
+    check(!fallback.reused && !fallback.source);
     check(pool.metrics().fallbacks==1 && pool.metrics().idle==0);
 
     // Exhaustively verify the optimum on small random batches against

@@ -33,6 +33,10 @@ struct Channel {
     int slots = 4, engine_slots = 4, batch_size = 256;
     int step_tokens = 0, chunk_tokens = 64;
     int prefix_limit = 0, prefix_slots = 4, prefix_alignment = 1;
+    int prefix_defer_ms = 0;
+    std::atomic_int prefix_deferred{}, prefix_defer_active{}, prefix_defer_timeout{},
+                    prefix_defer_completed{}, prefix_defer_hits{}, prefix_defer_cancelled{},
+                    prefix_defer_over_cap{}, prefix_defer_low_gain{}, prefix_defer_revised{};
     std::atomic_int peak_step_tokens{};
     std::atomic<std::uint64_t> prefill_tokens{}, decode_tokens{};
     bool profile = false, request_timing = false;

@@ -19,8 +19,9 @@ public:
     struct Input {
         std::string_view key;
         std::span<const std::int32_t> tokens;
+        std::uint64_t source{};
     };
-    struct Grant { int slot=0, reused=0; };
+    struct Grant { int slot=0, reused=0; std::uint64_t source{}; };
     struct Stats {
         int idle=0;
         std::uint64_t lookups=0, hits=0, reused=0, evictions=0, fallbacks=0;
@@ -32,6 +33,7 @@ private:
         std::uint64_t age=0;
         std::string key;
         std::vector<std::int32_t> prompt;
+        std::uint64_t source{};
     };
     int width, limit, alignment;
     std::array<Slot,8> slots;
@@ -39,15 +41,7 @@ private:
     std::uint64_t clock=0;
 
     int common(const Slot& s, const Input& in) const {
-        if (s.prompt.empty() || in.key.empty() || in.key!=s.key) return 0;
-        // The service does not keep logits. Re-evaluate at least the last input token.
-        const int end=std::min(int(s.prompt.size()),int(in.tokens.size())-1);
-        int n=0;
-        while (n<end && s.prompt[n]==in.tokens[n]) ++n;
-        // Recompute the partial chunk so a fixed-chunk, single-sequence
-        // decode sees the same prefill boundaries as a cold request.
-        n-=n%alignment;
-        return n>=minimum ? n : 0;
+        return reusable({s.key,s.prompt},in);
     }
     void forget(int i) {
         auto& s=slots[i];
@@ -70,6 +64,21 @@ public:
         if (n<1 || n>8 || tokens<0 || align<1) throw std::invalid_argument("prefix pool configuration");
     }
     const Stats& metrics() const { return stats; }
+    int reusable(Input cached, Input candidate) const {
+        if (candidate.key.empty() || candidate.key!=cached.key) return 0;
+        // No cached logits. Re-evaluate the last token and any partial chunk.
+        const int end=std::min({limit,int(cached.tokens.size()),int(candidate.tokens.size())-1});
+        int n=0;
+        while (n<end && cached.tokens[n]==candidate.tokens[n]) ++n;
+        n-=n%alignment;
+        return n>=minimum ? n : 0;
+    }
+    int best_idle(Input candidate) const {
+        int best=0;
+        for (int i=0;i<width;++i)
+            if (!slots[i].active) best=std::max(best,common(slots[i],candidate));
+        return best;
+    }
 
     // Assign a newly admitted batch together. Maximizing total shared length
     // avoids an early short match taking the only slot useful to a later request.
@@ -115,7 +124,7 @@ public:
             for (int r=0;r<count;++r) out[r].slot=ids[r];
         }
         for (int r=0;r<count;++r) {
-            auto& [i,reused]=out[r];
+            auto& [i,reused,source]=out[r];
             if (limit && !in[r].key.empty()) ++stats.lookups;
             if (!slots[i].prompt.empty()) {
                 if (!reused) ++stats.evictions;
@@ -123,6 +132,7 @@ public:
                     ++stats.fallbacks;
                     reused=0;
                 }
+                if (reused) source=slots[i].source;
                 forget(i);
             }
             slots[i].active=true;
@@ -150,6 +160,7 @@ public:
             slot.key=in.key;
             slot.prompt.assign(in.tokens.begin(),in.tokens.begin()+keep);
             slot.age=++clock;
+            slot.source=in.source;
             stats.idle+=keep;
         }
         evict(allowed,trim);

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace flow {
@@ -63,6 +64,7 @@ public:
     bool remove(Id id);
     void update(Id id, double early);
     void step(double now);
+    void step(double now, std::span<const Id> deferred);
     // Call once per successful synchronous model batch, never on a mere poll.
     void advance_round();
     int used() const;

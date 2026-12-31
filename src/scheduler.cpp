@@ -176,6 +176,22 @@ std::size_t Scheduler::choose(double now, int free) const {
 }
 
 void Scheduler::step(double now) {
+    step(now,{});
+}
+
+void Scheduler::step(double now, std::span<const Id> deferred) {
+    if (!deferred.empty()) {
+        if (config.policy!=Policy::fcfs) throw std::invalid_argument("defer requires FCFS");
+        // Only eligibility changes. A KV miss at the first eligible job
+        // still stops FCFS, and passing a deferred job is not a KV bypass.
+        std::size_t i=0;
+        while (i<queue.size() && int(running.size())<config.slots) {
+            if (std::ranges::find(deferred,queue[i].id)!=deferred.end()) ++i;
+            else if (fits(queue[i],config.capacity-used())) admit(i);
+            else break;
+        }
+        return;
+    }
     if (head) {
         int reference = 0;
         KvPeak before_backfills;

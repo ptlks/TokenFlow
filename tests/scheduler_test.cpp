@@ -1,5 +1,6 @@
 #include "scheduler.hpp"
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <random>
 #include <source_location>
@@ -24,6 +25,41 @@ Scheduler scenario(Policy policy, double late = 70, bool cooldown = false) {
 }
 
 int main() {
+    const std::array<Id,2> deferred{1,3};
+    Scheduler filtered({100,3,Policy::fcfs});
+    for (Id id=1;id<=5;++id) filtered.submit({id,10,10,0,10,1,10});
+    filtered.step(0,deferred);
+    check(filtered.active().size()==3 && filtered.active()[0].id==2 &&
+          filtered.active()[1].id==4 && filtered.active()[2].id==5);
+    check(filtered.waiting().size()==2 && filtered.waiting()[0].id==1 &&
+          filtered.waiting()[0].skips==3 && filtered.waiting()[1].id==3 &&
+          filtered.waiting()[1].skips==2 && filtered.metrics().reorders==3);
+    filtered.remove(2);
+    filtered.remove(4);
+    filtered.step(1,deferred);
+    check(filtered.active().size()==1);
+    filtered.step(2);
+    check(filtered.active()[1].id==1 && filtered.active()[2].id==3);
+    check(!filtered.metrics().bypasses && !filtered.metrics().opportunities &&
+          !filtered.metrics().blocked_rounds && !filtered.metrics().observed_rounds);
+    Scheduler tight({100,4,Policy::fcfs});
+    tight.submit({9,69,1,0,10,1,10});
+    tight.submit({1,59,1,0,10,1,10});
+    tight.submit({2,39,1,0,10,1,10});
+    tight.submit({4,9,1,0,10,1,10});
+    tight.step(0,deferred);
+    check(tight.active().size()==1 && tight.waiting().size()==3 && !tight.metrics().opportunities);
+    tight.remove(9);
+    tight.step(1,deferred);
+    check(tight.used()==50 && tight.waiting().front().skips==2 && !tight.metrics().bypasses);
+    for (auto policy : {Policy::sjf,Policy::hrrn,Policy::fit,Policy::guarded,Policy::bounded,Policy::adaptive}) {
+        Scheduler other_policy({100,2,policy});
+        other_policy.step(0,{});
+        bool rejected=false;
+        try { other_policy.step(0,deferred); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        check(rejected);
+    }
     Scheduler fill({100,4,Policy::guarded});
     for (Id id=1; id<=4; ++id) fill.submit({id,10,10,0,10,1,10});
     fill.step(0);

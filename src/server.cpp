@@ -8,6 +8,7 @@
 #include "step_profile.hpp"
 #include "token_plan.hpp"
 #include "prefix_pool.hpp"
+#include "prefix_defer.hpp"
 #include "request_timing.hpp"
 #include <boost/json.hpp>
 #include <array>
@@ -27,6 +28,8 @@ struct State {
     int visible{};
     int reused{};
     bool keep_prefix{};
+    PrefixWait prefix_wait{};
+    bool counted_active{}, counted_over_cap{}, counted_low_gain{};
     RequestTiming timing{};
     LengthHistory::Estimate length{};
     double cap_ms{}, median_ms{}, mean_ms{};
@@ -109,19 +112,69 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         return !keep;
     };
     std::map<Id,State> requests;
+    // Outstanding waits are cancelled if the worker stops between batches.
+    struct CancelWaits {
+        Channel& channel;
+        ~CancelWaits() {
+            const int left=channel.prefix_defer_active.exchange(0);
+            if (left) channel.prefix_defer_cancelled+=left;
+        }
+    } cancel_waits{bus};
+    auto account = [&](State& state) {
+        const auto& wait=state.prefix_wait;
+        if (wait.reason==DeferReason::over_cap && !state.counted_over_cap) {
+            ++bus.prefix_defer_over_cap;
+            state.counted_over_cap=true;
+        }
+        if (wait.reason==DeferReason::low_gain && !state.counted_low_gain) {
+            ++bus.prefix_defer_low_gain;
+            state.counted_low_gain=true;
+        }
+        if (state.counted_active==wait.active()) return;
+        state.counted_active=wait.active();
+        if (wait.active()) {
+            ++bus.prefix_deferred;
+            ++bus.prefix_defer_active;
+        } else {
+            --bus.prefix_defer_active;
+            switch (wait.reason) {
+                case DeferReason::timeout: ++bus.prefix_defer_timeout; break;
+                case DeferReason::completed: ++bus.prefix_defer_completed; break;
+                case DeferReason::cancelled: ++bus.prefix_defer_cancelled; break;
+                case DeferReason::revised: ++bus.prefix_defer_revised; break;
+                default: break;
+            }
+        }
+    };
     auto publish = [&] {
         int positions = 0;
         for (const auto& req : scheduler.active()) positions += requests.at(req.id).pos;
         // Readers must not combine a new reservation with an old idle balance.
         bus.telemetry.update(int(scheduler.active().size()),scheduler.used(),positions,prefixes.metrics());
     };
-    auto retire = [&](Id id) {
+    auto retire = [&](Id id, double decision=0) {
         auto& state = requests.at(id);
         scheduler.remove(id);
         if (state.slot >= 0) {
             PrefixPool::Input cached{};
-            if (state.keep_prefix) cached={state.job->cache_key,state.input};
+            if (state.keep_prefix) cached={state.job->cache_key,state.input,id};
             prefixes.retire(state.slot,cached,config.capacity-scheduler.used(),trim);
+        }
+        if (bus.prefix_defer_ms) {
+            const double now=decision ? decision : now_ms();
+            if (state.prefix_wait.active()) {
+                const auto reason=bus.admission.expired(state.job->arrival,now)
+                    ? DeferReason::timeout : DeferReason::cancelled;
+                release_prefix_wait(state.prefix_wait,reason,now);
+                account(state);
+            }
+            if (state.slot>=0) for (const auto& req : scheduler.waiting()) {
+                auto& child=requests.at(req.id);
+                auto& wait=child.prefix_wait;
+                if (!wait.active() || wait.parent!=id) continue;
+                release_prefix_wait(wait,state.keep_prefix ? DeferReason::completed : DeferReason::cancelled,now);
+                account(child);
+            }
         }
         requests.erase(id);
         publish();
@@ -287,10 +340,26 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 ++bus.cancelled;
             }
         }
-        for (auto id : finished) retire(id);
+        for (auto id : finished) retire(id,decision_ms);
         finished.clear();
         if (profile) times.decision = now_ms();
-        scheduler.step(decision_ms);
+        if (bus.prefix_defer_ms) {
+            std::vector<PrefixJob> running;
+            std::vector<PrefixCandidate> waiting;
+            auto view = [&](const Request& req) {
+                const auto& s=requests.at(req.id);
+                return PrefixJob{req.id,req.arrival,{s.job->cache_key,s.input},
+                                 req.limit,s.pos,s.produced,s.job->cancelled.load()};
+            };
+            for (const auto& req : scheduler.active()) running.push_back(view(req));
+            for (const auto& req : scheduler.waiting())
+                waiting.push_back({view(req),requests.at(req.id).prefix_wait});
+            const int width=std::clamp(int(running.size()),1,config.slots);
+            auto deferred=prefix_holds(prefixes,predictor,width,running,waiting,
+                                       decision_ms,bus.prefix_defer_ms,gate.limit_ms);
+            for (const auto& req : scheduler.waiting()) account(requests.at(req.id));
+            scheduler.step(decision_ms,deferred);
+        } else scheduler.step(decision_ms);
         if (profile) times.chosen = now_ms();
         if (trace) trace->step(decision_ms,scheduler);
         auto& active = scheduler.active();
@@ -314,6 +383,12 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 if (bus.request_timing) state.timing.admit(decision_ms);
                 state.slot=grants[i].slot;
                 state.pos=state.reused=grants[i].reused;
+                auto& wait=state.prefix_wait;
+                if (wait.reason==DeferReason::completed && grants[i].reused>0 &&
+                    grants[i].source==wait.parent) {
+                    wait.parent_hit=true;
+                    ++bus.prefix_defer_hits;
+                }
                 if (gate.mode!=Gate::off) state.job->send(200,": accepted\n\n",false);
             }
         }
@@ -453,6 +528,16 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                     stats["reused_prompt_tokens"]=state.reused;
                     state.keep_prefix=!state.job->cache_key.empty() && !state.job->cancelled;
                 }
+                if (bus.prefix_defer_ms && !state.job->cache_key.empty()) {
+                    const auto& wait=state.prefix_wait;
+                    json::object detail{{"reason",defer_reason_name(wait.reason)},{"defer_ms",wait.defer_ms},
+                                        {"overrun_ms",wait.overrun_ms},{"parent_hit",wait.parent_hit}};
+                    if (wait.estimate) {
+                        detail["remaining_ms"]=wait.estimate->remaining_ms;
+                        detail["saving_ms"]=wait.estimate->saving_ms;
+                    }
+                    stats["prefix_defer_v1"]=std::move(detail);
+                }
                 if (state.remaining32) stats["remaining32"] = state.remaining32;
                 if (sample.tpot_ms) stats["tpot_ms"] = *sample.tpot_ms;
                 auto tail = frame(req.id,"",eos ? "stop" : "length",std::move(stats));
@@ -526,6 +611,10 @@ int main(int argc,char** argv) try {
             bus.profile || std::string_view(argv[4])=="adaptive-peak"))
         throw std::invalid_argument("prefix cache requires >=32 positions, fixed KV reservation and tracing off");
     bus.step_tokens=env_int("TOKENFLOW_STEP_TOKENS",0,0,bus.batch_size);
+    bus.prefix_defer_ms=env_int("TOKENFLOW_PREFIX_DEFER_MS",0,0,1000);
+    if (bus.prefix_defer_ms && (bus.prefix_limit<PrefixPool::minimum || policy!=Policy::fcfs ||
+            bus.step_tokens || (admission.mode!=Gate::off && admission.mode!=Gate::expire)))
+        throw std::invalid_argument("prefix defer requires prefix cache, FCFS, fixed chunks and off or expire");
     if (bus.chunk_tokens!=prompt_chunk && (bus.step_tokens || DispatchTrace::enabled() ||
             std::string_view(argv[4])=="adaptive-peak"))
         throw std::invalid_argument("custom chunk conflicts with shared budget, peak or dispatch replay");
