@@ -140,16 +140,17 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         if (bus.prefix_defer_ms) {
             const double now=decision ? decision : now_ms();
             if (state.prefix_wait.active()) {
-                const auto reason=bus.admission.expired(state.job->arrival,now)
-                    ? DeferReason::timeout : DeferReason::cancelled;
-                release_prefix_wait(state.prefix_wait,reason,now);
+                auto& wait=state.prefix_wait;
+                release_prefix_wait(wait,defer_cancel_reason(wait,now),now);
                 account(state);
             }
             if (state.slot>=0) for (const auto& req : scheduler.waiting()) {
                 auto& child=requests.at(req.id);
                 auto& wait=child.prefix_wait;
                 if (!wait.active() || wait.parent!=id) continue;
-                release_prefix_wait(wait,state.keep_prefix ? DeferReason::completed : DeferReason::cancelled,now);
+                const auto reason=state.keep_prefix && !child.job->cancelled
+                    ? DeferReason::completed : defer_cancel_reason(wait,now);
+                release_prefix_wait(wait,reason,now);
                 account(child);
             }
         }
@@ -158,6 +159,10 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         --bus.outstanding;
     };
     const auto gate = bus.admission;
+    constexpr double request_timeout_ms=120000;
+    auto send_timeout = [](Job& job) {
+        job.send(200,"data: {\"error\":\"timeout\"}\n\ndata: [DONE]\n\n",true);
+    };
     std::optional<DispatchTrace> trace;
     std::optional<StepProfile> profile;
     if (bus.profile) profile.emplace(bus);
@@ -311,8 +316,8 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             } else if (state.slot < 0 && gate.expired(state.job->arrival,decision_ms)) {
                 reject(state,decision_ms,false);
                 finished.push_back(id);
-            } else if (decision_ms-state.job->arrival>120000) {
-                state.job->send(200,"data: {\"error\":\"timeout\"}\n\ndata: [DONE]\n\n",true);
+            } else if (decision_ms-state.job->arrival>request_timeout_ms) {
+                send_timeout(*state.job);
                 finished.push_back(id);
                 ++bus.cancelled;
             }
@@ -447,7 +452,20 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 state.timing.observe(input,input==0,synced-started);
             }
             ++seq;
-            if (state.row<0 || state.job->cancelled) continue;
+            // Retire all terminal sequences before advancing peak reservations,
+            // including cancellations during a prefill chunk with no logits.
+            if (state.job->cancelled) {
+                ++bus.cancelled;
+                finished.push_back(req.id);
+                continue;
+            }
+            if (synced-state.job->arrival>request_timeout_ms) {
+                send_timeout(*state.job);
+                ++bus.cancelled;
+                finished.push_back(req.id);
+                continue;
+            }
+            if (state.row<0) continue;
             state.next = llama_sampler_sample(greedy.get(),ctx,state.row);
             ++state.produced;
             bool eos = llama_vocab_is_eog(vocab,state.next);
@@ -569,6 +587,8 @@ int main(int argc,char** argv) try {
     if (argc<5 || argc>8) throw std::runtime_error(
         "usage: tokenflow model backend port policy [kv_budget [max_queue_ms [off|expire|predict|shadow|risk-shadow|consensus]]]");
     auto admission = Admission::parse(argc>=7 ? argv[6] : "0", argc==8 ? argv[7] : "");
+    if (std::string_view(argv[4])=="adaptive-peak" && admission.estimates())
+        throw std::invalid_argument("adaptive-peak requires off or expire admission");
     if (admission.scenarios() && std::string_view(argv[4])!="adaptive")
         throw std::invalid_argument("risk-shadow and consensus require adaptive");
     std::string budget = argc>=6 ? argv[5] : "8192";
@@ -593,13 +613,18 @@ int main(int argc,char** argv) try {
     bus.prefix_limit=env_int("TOKENFLOW_PREFIX_TOKENS",0,0,capacity);
     if (bus.prefix_limit && env_int("TOKENFLOW_PREFIX_ALIGN",1,0,1))
         bus.prefix_alignment=bus.chunk_tokens;
+    const int effective_min=((PrefixPool::minimum+bus.prefix_alignment-1)/bus.prefix_alignment)
+                            *bus.prefix_alignment;
+    if (bus.prefix_limit && bus.prefix_limit<effective_min)
+        throw std::invalid_argument("TOKENFLOW_PREFIX_TOKENS must be 0 or at least "+
+                                    std::to_string(effective_min)+" for this alignment");
     // Extra engine sequence IDs can retain idle KV. They never raise the
     // scheduler's active limit and cannot consume the next job's reservation.
     bus.prefix_slots=env_int("TOKENFLOW_PREFIX_SLOTS",bus.slots,bus.slots,
                              bus.prefix_limit ? bus.engine_slots : bus.slots);
-    if (bus.prefix_limit && (bus.prefix_limit<PrefixPool::minimum || DispatchTrace::enabled() ||
-            bus.profile || std::string_view(argv[4])=="adaptive-peak"))
-        throw std::invalid_argument("prefix cache requires >=32 positions, fixed KV reservation and tracing off");
+    if (bus.prefix_limit && (DispatchTrace::enabled() || bus.profile ||
+            std::string_view(argv[4])=="adaptive-peak"))
+        throw std::invalid_argument("prefix cache requires fixed KV reservation and tracing off");
     bus.step_tokens=env_int("TOKENFLOW_STEP_TOKENS",0,0,bus.batch_size);
     bus.prefix_defer_ms=env_int("TOKENFLOW_PREFIX_DEFER_MS",0,0,1000);
     bus.prefix_defer_v2=env_int("TOKENFLOW_PREFIX_DEFER_V2",0,0,1);

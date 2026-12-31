@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <source_location>
 #include <string>
@@ -48,10 +49,54 @@ int main() {
     tight.submit({2,39,1,0,10,1,10});
     tight.submit({4,9,1,0,10,1,10});
     tight.step(0,deferred);
-    check(tight.active().size()==1 && tight.waiting().size()==3 && !tight.metrics().opportunities);
+    check(tight.active().size()==1 && tight.waiting().size()==3 && tight.metrics().opportunities==1 &&
+          !tight.metrics().bypasses);
     tight.remove(9);
     tight.step(1,deferred);
     check(tight.used()==50 && tight.waiting().front().skips==2 && !tight.metrics().bypasses);
+    {
+        const std::array<Id,1> head_deferred{1};
+        Scheduler stalled({200,4,Policy::fcfs});
+        stalled.submit({10,99,1,0,10,1,10}); // admitted, reserves 100 KV
+        stalled.step(0);
+        check(stalled.used()==100);
+        stalled.submit({1,9,1,0,10,1,10});    // deferred
+        stalled.submit({2,100,1,0,10,1,10});  // eligible, 101 > 100 free
+        stalled.submit({3,49,1,0,10,1,10});   // eligible, 50 <= 100 free
+        stalled.step(1,head_deferred);
+        check(stalled.active().size()==1 && stalled.waiting().size()==3);
+        check(stalled.metrics().opportunities==1 && stalled.metrics().bypasses==0);
+        check(stalled.waiting()[0].id==1 && stalled.waiting()[1].id==2 &&
+              stalled.waiting()[2].id==3);
+    }
+    for (double invalid_now : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()}) {
+        Scheduler guard({100,2,Policy::fcfs});
+        guard.submit({1,9,1,0,10,1,10});
+        bool rejected=false;
+        try { guard.step(invalid_now); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        check(rejected && guard.active().empty() && guard.waiting().size()==1);
+        rejected=false;
+        try { guard.step(invalid_now,{}); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        check(rejected && guard.active().empty() && guard.waiting().size()==1);
+    }
+    {
+        Scheduler guard({100,2,Policy::fcfs});
+        guard.submit({1,49,1,0,10,1,10});
+        guard.step(0);
+        check(guard.active().size()==1);
+        for (double invalid_early : {std::numeric_limits<double>::quiet_NaN(),
+                                     std::numeric_limits<double>::infinity(),
+                                     -std::numeric_limits<double>::infinity(), -1.0}) {
+            bool rejected=false;
+            try { guard.update(1,invalid_early); }
+            catch (const std::invalid_argument&) { rejected=true; }
+            check(rejected);
+        }
+    }
     for (auto policy : {Policy::sjf,Policy::hrrn,Policy::fit,Policy::guarded,Policy::bounded,Policy::adaptive}) {
         Scheduler other_policy({100,2,policy});
         other_policy.step(0,{});

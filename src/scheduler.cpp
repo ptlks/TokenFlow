@@ -180,15 +180,23 @@ void Scheduler::step(double now) {
 }
 
 void Scheduler::step(double now, std::span<const Id> deferred) {
+    if (!std::isfinite(now)) throw std::invalid_argument("invalid step time");
     if (!deferred.empty()) {
         if (config.policy!=Policy::fcfs) throw std::invalid_argument("defer requires FCFS");
         // Only eligibility changes. A KV miss at the first eligible job
         // still stops FCFS, and passing a deferred job is not a KV bypass.
         std::size_t i=0;
         while (i<queue.size() && int(running.size())<config.slots) {
-            if (std::ranges::find(deferred,queue[i].id)!=deferred.end()) ++i;
-            else if (fits(queue[i],config.capacity-used())) admit(i);
-            else break;
+            if (std::ranges::find(deferred,queue[i].id)!=deferred.end()) { ++i; continue; }
+            const int free=config.capacity-used();
+            if (fits(queue[i],free)) { admit(i); continue; }
+            for (std::size_t k=i+1; k<queue.size(); ++k)
+                if (std::ranges::find(deferred,queue[k].id)==deferred.end() &&
+                    fits(queue[k],free)) {
+                    ++stats.opportunities;
+                    break;
+                }
+            break;
         }
         return;
     }

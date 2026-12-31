@@ -20,7 +20,6 @@ inline std::array<int,8> plan_tokens(std::span<const int> left, int budget, std:
         else { out[i]=1; --budget; }
     }
     if (!n) return out;
-    std::rotate(order.begin(),order.begin()+turn%n,order.begin()+n);
     while (n) {
         const int share=budget/n;
         int next=0;
@@ -34,6 +33,7 @@ inline std::array<int,8> plan_tokens(std::span<const int> left, int budget, std:
         // Divide the remainder only once. Giving the first sequence an
         // extra token after each short prompt leaves a systematic bias.
         if (next==n) {
+            std::rotate(order.begin(),order.begin()+turn%n,order.begin()+n);
             for (int j=0;j<n;++j) out[order[j]]=share+(j<budget%n);
             break;
         }

@@ -40,6 +40,22 @@ int main() {
             aligned.retire(0,{},1024,trim);
         }
     }
+    // Unaligned tails must not inflate idle accounting and trigger eviction.
+    {
+        PrefixPool tails(2,128,64);
+        Tokens first(65,1), second(65,2);
+        const std::array<Input,2> sessions{Input{"left",first},Input{"right",second}};
+        auto owned=tails.acquire(sessions,0,trim);
+        for (int i=0;i<2;++i) held[owned[i].slot]=65;
+        for (int i=0;i<2;++i)
+            tails.retire(owned[i].slot,{sessions[i].key,sessions[i].tokens,20u+unsigned(i)},128,trim);
+        check(tails.metrics().idle==128 && tails.metrics().evictions==0);
+        check(tails.best_idle(sessions[0])==64 && tails.best_idle(sessions[1])==64);
+        auto reused=tails.acquire(sessions,0,trim);
+        check(reused[0].reused==64 && reused[1].reused==64);
+        check(reused[0].source==20 && reused[1].source==21);
+        for (int i=0;i<2;++i) check(held[reused[i].slot]==64);
+    }
     PrefixPool pool(2,200);
     int id=pool.acquire(one,200,trim)[0].slot;
     held[id]=110;

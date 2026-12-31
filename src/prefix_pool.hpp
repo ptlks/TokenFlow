@@ -150,7 +150,8 @@ public:
         if (free<0 || i<0 || i>=width || !slots[i].active)
             throw std::logic_error("invalid sequence retirement");
         const int allowed=std::min(limit,free);
-        const int n=in.key.empty() ? 0 : std::min(allowed,int(in.tokens.size()));
+        int n=in.key.empty() ? 0 : std::min(allowed,int(in.tokens.size()));
+        n-=n%alignment;
         const int keep=n>=minimum ? n : 0;
         auto& slot=slots[i];
         slot.active=false;

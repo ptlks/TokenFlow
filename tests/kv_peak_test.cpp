@@ -91,6 +91,30 @@ void example() {
     }
 }
 
+void simultaneous_cancellation() {
+    // The final decode of one job coincides with the final prompt chunk
+    // of another. Both are cancelled during that batch, before sampling.
+    for (Id first : {1,2}) {
+        Scheduler s(setup(256));
+        s.submit(make(1,20,2));
+        s.submit(make(2,65,1));
+        s.submit(make(3,129,4));
+        s.step(0);
+        check(s.active().size()==3);
+        s.advance_round();
+        for (const auto& r : s.active())
+            check((r.progress+1==last_round(r))==(r.id!=3));
+        // retire() queries used() after each removal, including the first.
+        check(s.remove(first));
+        check(s.used()==brute(s.active()));
+        check(s.remove(3-first));
+        check(s.used()==133);
+        s.advance_round();
+        check(s.active().size()==1 && s.active()[0].id==3 && s.active()[0].progress==2);
+        check(s.used()==brute(s.active()));
+    }
+}
+
 void mixed() {
     std::mt19937 rng(6464);
     Scheduler s(setup(640));
@@ -134,6 +158,6 @@ void mixed() {
 }
 
 int main() {
-    example(); oracle(); mixed();
+    example(); simultaneous_cancellation(); oracle(); mixed();
     std::cout << "Verified 12000 KV peaks and 6000 scheduling rounds\n";
 }

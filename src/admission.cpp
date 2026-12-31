@@ -44,6 +44,7 @@ double Admission::projected_wait(Scheduler shadow, const Request& candidate, dou
 
 double Admission::review_wait(Scheduler shadow, Id target, double now,
                               const std::map<Id,double>& remaining_ms) const {
+    if (!std::isfinite(now)) throw std::invalid_argument("invalid review time");
     auto found = std::ranges::find(shadow.waiting(),target,&Request::id);
     if (found == shadow.waiting().end()) throw std::invalid_argument("request is not waiting");
     // step() mutates the vectors, so do not keep a reference into the queue.

@@ -112,7 +112,7 @@ def run():
         abort("cancel",long,False)
         assert idle()["prefix_evictions"]>=before["prefix_evictions"]+2
         assert single(long,"cancel")["reused_prompt_tokens"]==0
-        assert idle()["idle_prefix_tokens"]==1400
+        assert idle()["idle_prefix_tokens"]==1344
         before=idle()
         abort("cancel",long,True)
         assert idle()["reused_prompt_tokens"]==before["reused_prompt_tokens"]+1344

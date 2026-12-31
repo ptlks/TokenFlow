@@ -20,6 +20,19 @@ int main() {
     std::array<int,4> uneven{100,100,100,1};
     check(plan_tokens(uneven,9,0)==std::array<int,8>{3,3,2,1});
     try { plan_tokens(mixed,3,1); check(false); } catch (const std::invalid_argument&) {}
+    // A reclaimed short prompt must not bias which long prompt gets the
+    // remaining extra token across turns.
+    {
+        const std::array<int,3> loaded{100,100,1};
+        int extra_a=0, extra_b=0;
+        for (std::uint64_t turn=0; turn<200; ++turn) {
+            auto grant=plan_tokens(loaded,4,turn);
+            check(grant[2]==1 && grant[0]>=1 && grant[1]>=1 && grant[0]+grant[1]==3);
+            extra_a+=grant[0]-1;
+            extra_b+=grant[1]-1;
+        }
+        check(extra_a-extra_b<=1 && extra_b-extra_a<=1);
+    }
     Online predictor(32);
     check(predictor.cost(64,0,1,4)==8*48);
     check(Online(0,31).cost(63,0,1,4)==3*48);

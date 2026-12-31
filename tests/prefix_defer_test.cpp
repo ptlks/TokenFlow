@@ -186,20 +186,20 @@ static void test_congestion_budget() {
     check(prefix_holds(pool,speed,1,active,queue,70,300,0,{3,true,237})==held);
     check(wait.active() && !wait.congestion_entered && wait.deadline_ms==350);
 
-    // A held job consumes neither the free slot nor the KV needed by its
-    // successor. A cancelled candidate is likewise absent from the FCFS scan.
+    // The held job claims the only matching parent. Cancelling it frees
+    // the binding without consuming a slot or the successor's KV budget.
     wait={};
     prior={};
     queue[0].job=child;
     queue[0].job.id=3;
     check(prefix_holds(pool,speed,1,active,queue,800,300,0,{2,true,137})==
-          std::vector<Id>{3,4});
-    check(wait.congestion_entered && prior.congestion_entered);
-    check(wait.estimate && wait.estimate->decision_waiting==2);
-    wait={};
+          std::vector<Id>{3});
+    check(prior.congestion_entered && prior.parent==parent.id);
+    check(prior.estimate && prior.estimate->decision_waiting==2);
+    check(!wait.entered && !wait.estimate && !wait.parent);
     queue[0].job.cancelled=true;
-    check(prefix_holds(pool,speed,1,active,queue,90,300,0,{2,true,137})==held);
-    check(prior.reason==DeferReason::cancelled && wait.started_ms==90);
+    check(prefix_holds(pool,speed,1,active,queue,810,300,0,{2,true,137})==held);
+    check(prior.reason==DeferReason::cancelled && wait.started_ms==810);
 
     // T21: count exactly the active-state edges used by the server. A new
     // matching parent and a full scheduler must not rebind or restart a wait.
@@ -237,9 +237,86 @@ static void test_congestion_budget() {
     check(bus.prefix_defer_completed==1 && bus.prefix_defer_timeout==1);
 }
 
+static void test_exclusive_parent() {
+    const Tokens tokens(129,1);
+    const PrefixPool pool(4,256,64);
+    const Online speed;
+    const PrefixJob parent{1,0,{"k",tokens},2,129,1};
+    const PrefixJob child{3,0,{"k",tokens},8,0,0};
+    std::array parents{parent,parent};
+    parents[1].id=2;
+    parents[1].limit=3;
+    PrefixWait first, second;
+    std::array queue{PrefixCandidate{child,first},PrefixCandidate{child,second}};
+    queue[1].job.id=4;
+    const auto one=std::span(parents).first(1);
+    check(prefix_holds(pool,speed,1,one,queue,0,300)==std::vector<Id>{3});
+    check(first.active() && first.parent==1 && !second.entered && !second.estimate);
+
+    // The owner can be behind a newly eligible candidate in scheduler order.
+    first={};
+    check(prefix_holds(pool,speed,1,one,std::span(queue).last(1),10,300)==std::vector<Id>{4});
+    check(prefix_holds(pool,speed,1,one,queue,20,300)==std::vector<Id>{4});
+    check(!first.entered && second.parent==1 && second.started_ms==10);
+    check(prefix_holds(pool,speed,2,parents,queue,30,300)==std::vector<Id>{3,4});
+    check(first.parent==2 && second.parent==1 && second.started_ms==10);
+
+    // A cancelled owner later in the queue cannot block a new claim.
+    first={};
+    queue[1].job.cancelled=true;
+    check(prefix_holds(pool,speed,1,one,queue,40,300)==std::vector<Id>{3});
+    check(first.parent==1 && second.reason==DeferReason::cancelled);
+
+    // An expired v1 wait may upgrade under pressure only if its parent
+    // remains available. Test both orders at the original deadline.
+    queue[1].job.cancelled=false;
+    for (int owner : {0,1}) {
+        first={};
+        second={};
+        check(prefix_holds(pool,speed,1,one,std::span(queue).subspan(owner,1),10,300).size()==1);
+        check(prefix_holds(pool,speed,1,one,queue,300,300,0,{2,true})==std::vector<Id>{3});
+        check(first.active() && first.congestion_entered && first.parent==1);
+        check(!second.active() && second.reason==(owner ? DeferReason::timeout : DeferReason::none));
+    }
+}
+
+static void test_cancel_reason() {
+    const Tokens tokens(129,1);
+    const PrefixPool pool(2,256,64);
+    const Online speed;
+    const PrefixJob parent{1,0,{"k",tokens},2,129,1};
+    const PrefixJob child{2,0,{"k",tokens},8,0,0};
+    check(defer_cancel_reason(PrefixWait{},300)==DeferReason::cancelled);
+    for (double now : {99.0,100.0,105.0}) {
+        const auto expected=now<100 ? DeferReason::cancelled : DeferReason::timeout;
+        for (bool cancel_child : {false,true}) {
+            std::array active{parent};
+            PrefixWait wait;
+            std::array queue{PrefixCandidate{child,wait}};
+            Channel bus;
+            PrefixAccounting accounting;
+            check(prefix_holds(pool,speed,1,active,queue,10,100,500)==std::vector<Id>{2});
+            accounting.observe(bus,wait);
+            check(defer_cancel_reason(wait,now)==expected && bus.prefix_defer_active==1);
+            queue[0].job.cancelled=cancel_child;
+            active[0].cancelled=!cancel_child;
+            check(prefix_holds(pool,speed,1,active,queue,now,100,500).empty());
+            check(wait.reason==expected && wait.defer_ms==now-10);
+            check(wait.overrun_ms==std::max(0.0,now-100));
+            accounting.observe(bus,wait);
+            release_prefix_wait(wait,defer_cancel_reason(wait,now+1),now+1);
+            accounting.observe(bus,wait);
+            check(wait.reason==expected && bus.prefix_deferred==1 && bus.prefix_defer_active==0);
+            check(bus.prefix_defer_timeout==(now>=100) && bus.prefix_defer_cancelled==(now<100));
+        }
+    }
+}
+
 int main() {
     test_congestion_gain();
     test_congestion_budget();
+    test_exclusive_parent();
+    test_cancel_reason();
     const Tokens tokens(129,1);
     const PrefixPool pool(3,256,64);
     const Online speed;

@@ -1,6 +1,7 @@
 #include "admission.hpp"
 #include "scenarios.hpp"
 #include <iostream>
+#include <limits>
 #include <random>
 #include <source_location>
 #include <stdexcept>
@@ -95,6 +96,18 @@ int main() {
     try { shadow.review_wait(review,1,1020,{{1,50}}); }
     catch(const std::invalid_argument&) { not_waiting=true; }
     check(not_waiting);
+    for (double invalid_now : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()}) {
+        bool rejected=false;
+        try { shadow.review_wait(review,2,invalid_now,{{1,50}}); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        check(rejected);
+    }
+    bool negative_remaining=false;
+    try { shadow.review_wait(review,2,1020,{{1,-1}}); }
+    catch (const std::invalid_argument&) { negative_remaining=true; }
+    check(negative_remaining);
     for (auto policy : {Policy::adaptive,Policy::sjf,Policy::fcfs}) {
         Scheduler s({100,1,policy});
         s.submit(job(1,10,500));

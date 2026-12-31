@@ -3,6 +3,7 @@
 #include "prefix_pool.hpp"
 #include "scheduler.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <span>
@@ -49,6 +50,10 @@ struct PrefixWait {
     bool congestion_entered{};
     bool active() const { return reason==DeferReason::waiting; }
 };
+
+inline DeferReason defer_cancel_reason(const PrefixWait& wait, double now) {
+    return wait.active() && now>=wait.deadline_ms ? DeferReason::timeout : DeferReason::cancelled;
+}
 
 struct PrefixJob {
     Id id;
@@ -128,13 +133,27 @@ inline std::vector<Id> prefix_holds(const PrefixPool& pool, const Online& speed,
         eligible.push_back(&job);
         if (v2 && free_kv>=0) free_kv-=job.reserve;
     };
+    // A completed sequence can transfer its KV to only one child. Reserve
+    // existing bindings first, even when their owners are later in the queue.
+    std::array<Id,8> claimed_parents{};
+    int claimed=0;
+    auto is_claimed=[&](Id id) {
+        const auto end=claimed_parents.begin()+claimed;
+        return std::find(claimed_parents.begin(),end,id)!=end;
+    };
+    for (const auto& candidate : waiting) {
+        const auto& wait=candidate.wait;
+        if (wait.active() && !candidate.job.cancelled && now<wait.deadline_ms &&
+            !is_claimed(wait.parent) && std::ranges::find(active,wait.parent,&PrefixJob::id)!=active.end())
+            claimed_parents.at(claimed++)=wait.parent;
+    }
     for (const auto& candidate : waiting) {
         const auto& child=candidate.job;
         auto& wait=candidate.wait;
         const double deadline=wait.entered ? wait.deadline_ms : child.arrival+cap;
         const bool expired=now>=deadline;
         if (child.cancelled) {
-            release_prefix_wait(wait,expired ? DeferReason::timeout : DeferReason::cancelled,now);
+            release_prefix_wait(wait,defer_cancel_reason(wait,now),now);
             continue;
         }
         if (child.input.key.empty()) {
@@ -165,8 +184,11 @@ inline std::vector<Id> prefix_holds(const PrefixPool& pool, const Online& speed,
         const int idle=pool.best_idle(child.input);
         std::optional<PrefixEstimate> estimate;
         bool congestion=false;
+        // A late v2 upgrade must reclaim its original parent if still free.
+        const bool needs_claim=!wait.entered || expired;
         for (const auto& parent : active) {
             if (wait.entered && parent.id!=wait.parent) continue;
+            if (needs_claim && is_claimed(parent.id)) continue;
             auto e=prefix_estimate(pool,speed,width,parent,child,idle);
             if (!e) continue;
             if (v2 && (!std::isfinite(e->remaining_ms) || !std::isfinite(e->saving_ms))) continue;
@@ -201,7 +223,7 @@ inline std::vector<Id> prefix_holds(const PrefixPool& pool, const Online& speed,
             }
         }
         if (wait.active() && !estimate) {
-            release_prefix_wait(wait,expired ? DeferReason::timeout : DeferReason::cancelled,now);
+            release_prefix_wait(wait,defer_cancel_reason(wait,now),now);
         } else if (estimate) {
             wait.estimate=estimate;
             const bool over=!estimate->fits();
@@ -213,6 +235,7 @@ inline std::vector<Id> prefix_holds(const PrefixPool& pool, const Online& speed,
                     wait.deadline_ms=deadline;
                     wait.reason=DeferReason::waiting;
                 }
+                if (needs_claim) claimed_parents.at(claimed++)=wait.parent;
                 if (congestion) {
                     wait.congestion_entered=true;
                     wait.deadline_ms=extended;

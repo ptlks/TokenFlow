@@ -1,5 +1,6 @@
 #include "online.hpp"
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <random>
 int main() {
@@ -13,6 +14,28 @@ int main() {
     if (std::abs(model.predict(64,32,65,2,1).typical - 56) > 1e-9) throw std::runtime_error("feedback");
     if (model.predict(64,32,70,7,1).late || model.predict(64,64,0,0,1).late)
         throw std::runtime_error("fallback");
+    auto rejected = [](auto&& call) {
+        try { call(); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    {
+        flow::Online guarded;
+        auto before = guarded.predict(64,32,0,0,1);
+        for (double bad : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity(), -1.0}) {
+            if (!rejected([&] { guarded.observe(1,false,bad); }))
+                throw std::runtime_error("observe accepted invalid latency");
+            if (!rejected([&] { guarded.observe(1,true,bad); }))
+                throw std::runtime_error("observe accepted invalid latency");
+            if (!rejected([&] { guarded.cost(64,0,bad,1); }))
+                throw std::runtime_error("cost accepted invalid steps");
+        }
+        auto after = guarded.predict(64,32,0,0,1);
+        if (after.typical!=before.typical || after.early!=before.early || after.late!=before.late)
+            throw std::runtime_error("rejected observation changed forecast");
+    }
 
     // Match the original filter-and-sort implementation after duplicate
     // insertions, window eviction and many different generation checkpoints.
