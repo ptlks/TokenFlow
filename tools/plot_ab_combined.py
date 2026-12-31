@@ -31,12 +31,26 @@ GRID = "#dce5e6"
 BG = "#f7f9f9"
 
 ARMS = ("C1_base", "A_only", "AB_lru", "ABE_density")
-ARM_TICKS = (
-    "C1_base\nInput Prefix",
-    "A_only\n+Generated KV",
-    "AB_lru\nA+B (LRU)",
-    "ABE_density\nA+B+E2",
-)
+EVICT_META = {
+    "freq": ("E1", "Freq Eviction (E1)", "freq eviction", "ABE_freq"),
+    "density": ("E2", "Density Eviction (E2)", "density eviction", "ABE_density"),
+    "decay": ("E3", "Decay Eviction (E3)", "decay eviction", "ABE_decay"),
+}
+
+
+def evict_meta(config):
+    policy = str(as_dict(config).get("evict_policy") or "density").strip().lower()
+    return EVICT_META.get(policy, EVICT_META["density"])
+
+
+def arm_ticks(config):
+    tag, _title, _short, display = evict_meta(config)
+    return (
+        "C1_base\nInput Prefix",
+        "A_only\n+Generated KV",
+        "AB_lru\nA+B (LRU)",
+        f"{display}\nA+B+{tag}",
+    )
 BLUE = "#2d5baf"
 TEAL = "#08796a"
 AMBER = "#c9861a"
@@ -407,7 +421,7 @@ def draw_panel_a(ax, plot_data):
     ax.set_xlim(-0.55, 3.55)
     ax.set_ylim(0, max_value * 1.62 if max_value > 0 else 1.0)
     ax.set_xticks(xs)
-    ax.set_xticklabels(ARM_TICKS, fontsize=8.2)
+    ax.set_xticklabels(arm_ticks(plot_data["config"]), fontsize=8.2)
     ax.set_ylabel("Prompt tokens (total)", fontsize=9.4)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
     ax.yaxis.set_major_formatter(
@@ -498,7 +512,7 @@ def draw_panel_b(ax, plot_data):
     ax.set_xlim(-0.55, 3.55)
     ax.set_ylim(0, max_value * 1.36 if max_value > 0 else 1.0)
     ax.set_xticks(xs)
-    ax.set_xticklabels(ARM_TICKS, fontsize=8.2)
+    ax.set_xticklabels(arm_ticks(plot_data["config"]), fontsize=8.2)
     ax.set_ylabel("Latency (ms)", fontsize=9.4)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
     ax.set_title(
@@ -525,11 +539,13 @@ def draw_panel_b(ax, plot_data):
 
 
 def counterexample_text(plot_data):
+    _tag, _title, _short, display4 = evict_meta(plot_data["config"])
     lines = ["Honest counterexamples vs C1_base:"]
     for arm in ("A_only", "AB_lru", "ABE_density"):
+        label = display4 if arm == "ABE_density" else arm
         items = plot_data["regressions_by_arm"].get(arm) or []
         if not items:
-            lines.append(f"{arm}: none detected")
+            lines.append(f"{label}: none detected")
             continue
         parts = []
         for item in items:
@@ -541,7 +557,7 @@ def counterexample_text(plot_data):
             else:
                 parts.append(short)
         wrapped = textwrap.wrap(
-            f"{arm}: " + ", ".join(parts),
+            f"{label}: " + ", ".join(parts),
             width=47,
             subsequent_indent="  ",
         )
@@ -635,7 +651,7 @@ def draw_panel_c(ax, plot_data):
         0, peak_max * 1.55 if peak_max > 0 else 1.0
     )
     ax.set_xticks(xs)
-    ax.set_xticklabels(ARM_TICKS, fontsize=8.2)
+    ax.set_xticklabels(arm_ticks(plot_data["config"]), fontsize=8.2)
     ax.set_ylabel("TPOT-qualified throughput (tok/s)", fontsize=9.4)
     ax_r.set_ylabel("Peak step tokens", fontsize=9.4)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
@@ -712,6 +728,7 @@ def draw_combined(plot_data, out_dir):
     gpu = gpu_name(config.get("gpu"))
     generated = plot_data.get("generated_at") or "n/a"
 
+    tag, evict_title, evict_short, _display4 = evict_meta(config)
     fig, axes = plt.subplots(1, 3, figsize=(17.2, 7.4))
     fig.subplots_adjust(
         top=0.80,
@@ -723,7 +740,7 @@ def draw_combined(plot_data, out_dir):
     fig.text(
         0.040,
         0.955,
-        "TokenFlow    /    A+B+E2 FULL-STACK COMBINED",
+        f"TokenFlow    /    A+B+{tag} FULL-STACK COMBINED",
         color=BLUE,
         weight="bold",
         fontsize=10.8,
@@ -733,7 +750,7 @@ def draw_combined(plot_data, out_dir):
         0.900,
         (
             "Feature Stack Interaction: Generated KV (A) + "
-            "Defer/Step (B) + Density Eviction (E2)"
+            f"Defer/Step (B) + {evict_title}"
         ),
         fontsize=18.2,
         weight="bold",
@@ -761,7 +778,7 @@ def draw_combined(plot_data, out_dir):
         0.075,
         (
             "A = generated-answer KV retention | "
-            "B = prefix_defer_v2 + step_tokens=64 | E2 = density eviction.  "
+            f"B = prefix_defer_v2 + step_tokens=64 | {tag} = {evict_short}.  "
             "Red outline = worse than C1_base in that metric's direction."
         ),
         color=DIM,

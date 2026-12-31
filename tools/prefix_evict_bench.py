@@ -406,7 +406,7 @@ def generate_histories(args):
             before = wait_idle()
             record, text = chat(
                 turn1_messages,
-                TURN1_MAX_TOKENS,
+                TURN1_MAX_TOKENS if recipe["kind"] == "two_turn" else recipe["max_tokens"],
                 None,
             )
             parsed = parse_record(record, f"generation/{sid}/turn1", False)
@@ -832,7 +832,7 @@ def build_budget_tables(samples, budgets, *, workload=None):
 
 def annotate_matches_lru(samples):
     lru_by_key = {
-        (row.get("trial"), row.get("workload"), row.get("index")): row.get(
+        (row.get("trial"), row.get("budget"), row.get("workload"), row.get("index")): row.get(
             "output_sha256"
         )
         for row in samples
@@ -840,7 +840,7 @@ def annotate_matches_lru(samples):
     }
     for row in samples:
         reference = lru_by_key.get(
-            (row.get("trial"), row.get("workload"), row.get("index"))
+            (row.get("trial"), row.get("budget"), row.get("workload"), row.get("index"))
         )
         if reference is not None:
             row["matches_lru"] = row.get("output_sha256") == reference
@@ -1120,12 +1120,12 @@ def render_report(summary):
         f"- 紧预算 / tight budget = `{prereg['tight_budget']}`，宽松预算 / loose budget = "
         f"`{prereg['loose_budget']}`。",
         f"- 收益门槛 / benefit gate: 相对 `E0 (LRU)`，紧预算下全部三个负载段合并后的"
-        f"总复用降幅 >= {prereg['benefit_gate_pct']:.0f}% 或总预填充降幅 >= "
+        f"总复用增幅 >= {prereg['benefit_gate_pct']:.0f}% 或总预填充降幅 >= "
         f"{prereg['benefit_gate_pct']:.0f}%，且任一负载段不得出现超过 "
         f"{prereg.get('severe_reuse_regression_pct', SEVERE_REUSE_REGRESSION_PCT):.0f}% "
         "的严重复用退化（防止 `hotspot_shift` 锁死）。"
-        " / Tight-budget aggregate reduction across all three workload segments "
-        ">= 5% in total reused tokens OR total prefill tokens, AND no workload "
+        " / Tight-budget aggregate gain across all three workload segments "
+        ">= 5% in total reused tokens OR >= 5% reduction in total prefill tokens, AND no workload "
         "segment has a reused-token regression worse than 10%.",
         f"- 宽松预算守门 / loose guard: 总复用、总预填充、热点 TTFT 均值或 P95 任一项"
         f"相对 `E0 (LRU)` 退化 >= {prereg['degradation_tolerance_pct']:.0f}% 即视为明显退化。"

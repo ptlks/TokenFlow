@@ -761,7 +761,7 @@ def generate_histories(args):
         slots=SLOTS,
         engine_slots=ENGINE_SLOTS,
         prefix_tokens=0,
-        prefix_slots=PREFIX_SLOTS,
+        prefix_slots=SLOTS,
         prefix_align=PREFIX_ALIGN,
         prefix_generated=False,
         prefix_defer_ms=0,

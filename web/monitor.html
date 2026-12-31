@@ -211,7 +211,7 @@ function draw(x){
   put("peak_positions",fmtCount(x.peak_positions));
   put("outstanding",fmtCount(x.outstanding));
   put("prefix_generated",onOff(x.prefix_generated));
-  put("prefix_evict",x.prefix_evict==="lru"?"lru":x.prefix_evict==="freq"?"freq":x.prefix_evict==="density"?"density":"—");
+  put("prefix_evict",["lru","freq","density","decay"].includes(x.prefix_evict)?x.prefix_evict:"—");
   put("step_token_budget",fmtCount(x.step_token_budget));
   put("peak_step_tokens",fmtCount(x.peak_step_tokens));
   if(x.prefix_limit){
