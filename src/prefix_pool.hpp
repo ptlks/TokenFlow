@@ -10,7 +10,20 @@
 #include <vector>
 
 namespace flow {
-// An idle sequence can keep a prefix of a completed prompt. A hit takes
+inline std::vector<std::int32_t> committed_prefix_tokens(
+        std::span<const std::int32_t> input, std::span<const std::int32_t> committed_answer,
+        int pos, bool include_generated) {
+    if (!include_generated) return {input.begin(),input.end()};
+    if (pos<0 || input.size()+committed_answer.size()!=std::size_t(pos))
+        throw std::logic_error("committed KV token count mismatch");
+    std::vector<std::int32_t> tokens;
+    tokens.reserve(pos);
+    tokens.insert(tokens.end(),input.begin(),input.end());
+    tokens.insert(tokens.end(),committed_answer.begin(),committed_answer.end());
+    return tokens;
+}
+
+// An idle sequence can keep a prefix of a completed request. A hit takes
 // ownership of that same sequence. There is no copy and no active KV sharing.
 // The backend callback trim(slot, keep) must leave exactly [0,keep) on success
 // and clear the entire sequence on failure.

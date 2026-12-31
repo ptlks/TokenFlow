@@ -21,6 +21,7 @@ using namespace flow;
 struct State {
     std::shared_ptr<Job> job;
     Tokens input;
+    Tokens committed_answer{};
     int slot = -1, pos = 0, produced = 0, row = -1;
     llama_token next{};
     std::string pending{};
@@ -133,8 +134,16 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         auto& state = requests.at(id);
         scheduler.remove(id);
         if (state.slot >= 0) {
+            // Sending the final frame can still cancel a slow or disconnected client.
+            if (bus.prefix_generated && state.job->cancelled) state.keep_prefix=false;
+            Tokens completed_tokens;
             PrefixPool::Input cached{};
-            if (state.keep_prefix) cached={state.job->cache_key,state.input,id};
+            if (state.keep_prefix && bus.prefix_generated) {
+                completed_tokens=committed_prefix_tokens(state.input,state.committed_answer,state.pos,true);
+                cached={state.job->cache_key,completed_tokens,id};
+            } else if (state.keep_prefix) {
+                cached={state.job->cache_key,state.input,id};
+            }
             prefixes.retire(state.slot,cached,config.capacity-scheduler.used(),trim);
         }
         if (bus.prefix_defer_ms) {
@@ -447,10 +456,13 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         seq=0;
         for (auto& req : active) {
             auto& state = requests.at(req.id);
+            const int input=fed_input[seq];
             if (bus.request_timing) {
-                const int input=fed_input[seq];
                 state.timing.observe(input,input==0,synced-started);
             }
+            // The decode batch just committed the previous sample to KV.
+            if (bus.prefix_generated && !state.job->cache_key.empty() && input==0)
+                state.committed_answer.push_back(state.next);
             ++seq;
             // Retire all terminal sequences before advancing peak reservations,
             // including cancellations during a prefill chunk with no logits.
@@ -523,6 +535,8 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                 }
                 if (bus.prefix_limit) {
                     stats["reused_prompt_tokens"]=state.reused;
+                    if (bus.prefix_generated)
+                        stats["committed_answer_tokens"]=int(state.committed_answer.size());
                     state.keep_prefix=!state.job->cache_key.empty() && !state.job->cancelled;
                 }
                 if (bus.prefix_defer_ms>0 && !state.job->cache_key.empty()) {
@@ -611,6 +625,9 @@ int main(int argc,char** argv) try {
     bus.request_timing=env_int("TOKENFLOW_TIMING",0,0,1);
     bus.chunk_tokens=env_int("TOKENFLOW_CHUNK_TOKENS",prompt_chunk,1,prompt_chunk);
     bus.prefix_limit=env_int("TOKENFLOW_PREFIX_TOKENS",0,0,capacity);
+    bus.prefix_generated=env_int("TOKENFLOW_PREFIX_GENERATED",0,0,1);
+    if (bus.prefix_generated && !bus.prefix_limit)
+        throw std::invalid_argument("TOKENFLOW_PREFIX_GENERATED requires TOKENFLOW_PREFIX_TOKENS");
     if (bus.prefix_limit && env_int("TOKENFLOW_PREFIX_ALIGN",1,0,1))
         bus.prefix_alignment=bus.chunk_tokens;
     const int effective_min=((PrefixPool::minimum+bus.prefix_alignment-1)/bus.prefix_alignment)

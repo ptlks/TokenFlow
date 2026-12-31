@@ -142,6 +142,7 @@ TOKENFLOW_PREFIX_TOKENS=2048 bash tools/serve.sh 8097 fcfs
 |设置|含义|
 |---|---|
 |`TOKENFLOW_PREFIX_TOKENS`|所有空闲序列合计最多保留的位置数，0 关闭。开启时至少 32 且不超过 KV 总预算。默认按 64 对齐时，至少保留 64 才可能命中。|
+|`TOKENFLOW_PREFIX_GENERATED`|Defaults to `0` (prompt only). Set to `1` to include answer tokens. Requires a positive `TOKENFLOW_PREFIX_TOKENS` when enabled.|
 |`TOKENFLOW_PREFIX_SLOTS`|可用于活跃请求或空闲前缀的序列总数，默认等于执行槽数，不能超过 `TOKENFLOW_ENGINE_SLOTS`。|
 |`TOKENFLOW_PREFIX_ALIGN`|默认 1，复用长度向下取整到 `TOKENFLOW_CHUNK_TOKENS` 指定的分块边界。仍需满足最少 32 个 token，例如分块为 31 时，从 62 个位置起可以命中。`0` 为[不对齐对照](../results/alignment/README.md)，可能改变输出。使用共享预算时单次处理量会变，对齐也不能保证批形状一致。|
 
@@ -151,7 +152,11 @@ TOKENFLOW_PREFIX_TOKENS=2048 bash tools/serve.sh 8097 fcfs
 TOKENFLOW_ENGINE_SLOTS=8 TOKENFLOW_PREFIX_SLOTS=8 TOKENFLOW_PREFIX_TOKENS=4096 bash tools/serve.sh 8097 fcfs
 ~~~
 
-前缀缓存只复用已完成请求的输入部分。活动请求仍然全量预留，空闲项随时可回收。不能与依赖完整输入进度的 adaptive-peak、逐轮调度日志或步骤计时同时打开。启用时每条 SSE 的末帧额外返回 `reused_prompt_tokens`。输入长度 `prompt` 和用量中的 `prompt_tokens` 仍计完整输入。
+With `TOKENFLOW_PREFIX_GENERATED=1`, a completed request with a cache key can retain answer tokens already fed back into the model. The final sample never enters KV, whether it is EOS or the last visible token at `max_tokens`. Check `/metrics` for `prefix_generated`. When enabled, the final SSE event with `tokenflow` reports `committed_answer_tokens` before alignment and budget limits. Requests without a key report zero.
+
+Reusing decode KV can introduce small numerical differences compared with prefilling the same tokens again. Nearly tied logits can change the greedy choice. Longer prefixes can also increase evictions when sessions compete for space.
+
+活动请求仍然全量预留，空闲项随时可回收。不能与依赖完整输入进度的 adaptive-peak、逐轮调度日志或步骤计时同时打开。启用前缀缓存时每条 SSE 的末帧额外返回 `reused_prompt_tokens`。输入长度 `prompt` 和用量中的 `prompt_tokens` 仍计完整输入。
 
 监控中的 `reserved` 包含活动请求已写入和尚未写入的位置。`idle_prefix_tokens` 是额外的可回收位置，两项之和不超过逻辑预算。两项都反映位置数，不能换算成实际显存降幅。`prefix_lookups` 只统计带键并开始执行的请求，`prefix_hits` 统计其中命中的次数。用 `python3 tests/prefix_http.py` 可运行真实断连及回收验证。
 

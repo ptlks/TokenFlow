@@ -18,6 +18,62 @@ int main() {
         held[i]=keep;
         return true;
     };
+    {
+        const Tokens prompt(250,1);
+        const Request first={Input{"chat",prompt}};
+        auto check_turn=[&](const Tokens& sampled,bool generated,int expected,
+                            int cap=1024,int free=1024) {
+            const int produced=int(sampled.size());
+            const auto committed=std::span(sampled).first(produced-1);
+            const int pos=int(prompt.size())+produced-1;
+            const auto completed=flow::committed_prefix_tokens(prompt,committed,pos,generated);
+            Tokens next=prompt;
+            next.insert(next.end(),sampled.begin(),sampled.end());
+            next.push_back(101);
+            check(completed.size()==(generated ? std::size_t(pos) : prompt.size()));
+            check(std::equal(completed.begin(),completed.end(),next.begin()));
+
+            PrefixPool cache(1,cap,64);
+            const int slot=cache.acquire(first,0,trim)[0].slot;
+            held[slot]=pos;
+            cache.retire(slot,{"chat",completed,42},free,trim);
+            check(held[slot]==expected && cache.metrics().idle==expected);
+            check(expected<=std::min(cap,free) && cache.metrics().evictions==0);
+            const Request followup={Input{"chat",next}};
+            auto hit=cache.acquire(followup,0,trim)[0];
+            check(hit.reused==expected && hit.source==(expected ? 42u : 0u));
+            check(cache.metrics().idle==0 && held[hit.slot]==expected);
+            cache.retire(hit.slot,{},free,trim);
+            check(held[hit.slot]==0 && cache.metrics().idle==0);
+        };
+
+        // EOS (0) counts as a sample but never enters KV.
+        const Tokens short_turn{2,3,4,5,6,7,0};
+        Tokens long_turn(100);
+        std::iota(long_turn.begin(),long_turn.end(),2);
+        long_turn.back()=0;
+        check_turn(short_turn,true,256);  // keep == pos
+        check_turn(long_turn,true,320);   // 250 + 99, rounded down
+        check_turn({0},true,192);
+        check_turn(long_turn,false,192);
+
+        // At max_tokens=6 the last visible token would incorrectly fill a block.
+        check_turn({2,3,4,5,6,7},true,192);
+        check_turn(long_turn,true,256,300,512);
+        check_turn(long_turn,true,192,512,255);
+        check_turn(long_turn,true,0,512,63);
+
+        const auto committed=std::span(short_turn).first(6);
+        for (int pos : {-1,255,257}) {
+            try {
+                flow::committed_prefix_tokens(prompt,committed,pos,true);
+                check(false);
+            } catch (const std::logic_error& error) {
+                check(std::string_view(error.what())=="committed KV token count mismatch");
+            }
+        }
+        check(flow::committed_prefix_tokens(prompt,committed,250,false)==prompt);
+    }
     Tokens a(100,1), b=a;
     b[61]=2;
     const Request one={Input{"user",a}};

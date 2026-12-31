@@ -34,6 +34,7 @@ struct Channel {
     int slots = 4, engine_slots = 4, batch_size = 256;
     int step_tokens = 0, chunk_tokens = 64;
     int prefix_limit = 0, prefix_slots = 4, prefix_alignment = 1;
+    bool prefix_generated = false;
     int prefix_defer_ms = 0;
     bool prefix_defer_v2 = false;
     std::atomic_int prefix_deferred{}, prefix_defer_active{}, prefix_defer_timeout{},

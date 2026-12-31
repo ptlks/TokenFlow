@@ -46,7 +46,11 @@ class Session : public std::enable_shared_from_this<Session> {
                 if (error) return self->close();
                 self->writes.pop_front();
                 if (!self->writes.empty()) self->flush();
-                else if (self->done) self->close();
+                else if (self->done) {
+                    // A successful final write may beat the worker's cancellation check at retirement.
+                    if (self->bus.prefix_generated) self->pending.reset();
+                    self->close();
+                }
             });
     }
 
@@ -84,6 +88,7 @@ class Session : public std::enable_shared_from_this<Session> {
                 {"prefill_test",bus.prefill_test},{"chunk_tokens",bus.chunk_tokens},
                 {"prefix_limit",bus.prefix_limit},{"prefix_slots",bus.prefix_slots},
                 {"prefix_alignment",bus.prefix_alignment},
+                {"prefix_generated",bus.prefix_generated},
                 {"prefix_defer_ms",bus.prefix_defer_ms},
                 {"prefix_defer_v2",bus.prefix_defer_v2},
                 {"prefix_deferred",bus.prefix_deferred.load()},

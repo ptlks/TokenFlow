@@ -58,7 +58,7 @@ def stream(index, count, start, instruction="Count from 1 to 100.", limit=64):
 def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None,
              profile=None, slots=4, engine_slots=None, step_tokens=0, prefill_test="",chunk_tokens=64,
              prefix_tokens=0,prefix_slots=None,prefix_align=True,request_timing=False,
-             prefix_defer_ms=0,prefix_defer_v2=False):
+             prefix_defer_ms=0,prefix_defer_v2=False,prefix_generated=False):
     if trace is not None and profile is not None:
         raise ValueError("select just one event stream")
     try:
@@ -79,6 +79,7 @@ def instance(policy, budget=8192, *, max_queue_ms=0, admission="", trace=None,
                    TOKENFLOW_PREFIX_SLOTS=str(slots if prefix_slots is None else prefix_slots),
                    TOKENFLOW_PREFIX_DEFER_MS=str(prefix_defer_ms),
                    TOKENFLOW_PREFIX_DEFER_V2=str(int(prefix_defer_v2)),
+                   TOKENFLOW_PREFIX_GENERATED=str(int(prefix_generated)),
                    TOKENFLOW_PREFILL_TEST=prefill_test,
                    TOKENFLOW_PROFILE=str(int(profile is not None)),TOKENFLOW_SLOTS=str(slots),
                    TOKENFLOW_ENGINE_SLOTS=str(engine_slots if engine_slots is not None else max(slots,4)))
