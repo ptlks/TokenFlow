@@ -90,6 +90,7 @@ a{color:var(--blue)}
 <div><dt>命中 / 有会话键的请求</dt><dd id="prefixHits"></dd></div>
 <div><dt>累计跳过的输入 token</dt><dd id="reused"></dd></div>
 <div><dt>淘汰 / 裁剪失败回退</dt><dd id="evictions"></dd></div>
+<div><dt>淘汰策略</dt><dd id="prefix_evict">—</dd></div>
 <div><dt>回答 KV 延续</dt><dd id="prefix_generated">—</dd></div>
 <div><dt>步进 token 预算上限</dt><dd id="step_token_budget">—</dd></div>
 <div><dt>步进 token 实测峰值</dt><dd id="peak_step_tokens">—</dd></div>
@@ -210,6 +211,7 @@ function draw(x){
   put("peak_positions",fmtCount(x.peak_positions));
   put("outstanding",fmtCount(x.outstanding));
   put("prefix_generated",onOff(x.prefix_generated));
+  put("prefix_evict",x.prefix_evict==="lru"?"lru":x.prefix_evict==="freq"?"freq":x.prefix_evict==="density"?"density":"—");
   put("step_token_budget",fmtCount(x.step_token_budget));
   put("peak_step_tokens",fmtCount(x.peak_step_tokens));
   if(x.prefix_limit){

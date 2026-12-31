@@ -142,9 +142,18 @@ TOKENFLOW_PREFIX_TOKENS=2048 bash tools/serve.sh 8097 fcfs
 |设置|含义|
 |---|---|
 |`TOKENFLOW_PREFIX_TOKENS`|所有空闲序列合计最多保留的位置数，0 关闭。开启时至少 32 且不超过 KV 总预算。默认按 64 对齐时，至少保留 64 才可能命中。|
+|`TOKENFLOW_PREFIX_EVICT`|可选 `lru`（默认）、`freq` 或 `density`。后两者要求 `TOKENFLOW_PREFIX_TOKENS` 大于 0。`/metrics` 的 `prefix_evict` 显示当前策略。|
 |`TOKENFLOW_PREFIX_GENERATED`|Defaults to `0` (prompt only). Set to `1` to include answer tokens. Requires a positive `TOKENFLOW_PREFIX_TOKENS` when enabled.|
 |`TOKENFLOW_PREFIX_SLOTS`|可用于活跃请求或空闲前缀的序列总数，默认等于执行槽数，不能超过 `TOKENFLOW_ENGINE_SLOTS`。|
 |`TOKENFLOW_PREFIX_ALIGN`|默认 1，复用长度向下取整到 `TOKENFLOW_CHUNK_TOKENS` 指定的分块边界。仍需满足最少 32 个 token，例如分块为 31 时，从 62 个位置起可以命中。`0` 为[不对齐对照](../results/alignment/README.md)，可能改变输出。使用共享预算时单次处理量会变，对齐也不能保证批形状一致。|
+
+淘汰策略只在空闲前缀超出可用位置预算时生效，刚退役的前缀也参与淘汰。同批请求仍按总复用量最大化分配槽位。`freq` 和 `density` 统计最近 32 次带键访问，未命中也占一次，预览和无键请求不计入窗口。
+
+- `lru` 优先淘汰最早退役的前缀。
+- `freq` 优先淘汰窗口内同键命中次数最少的前缀。
+- `density` 优先淘汰 `(1 + 窗口内同键累计复用块数) / 当前保留块数` 最小的前缀。每块包含 `prefix_alignment` 个位置。
+
+同分时先淘汰最早退役的前缀，再选槽位编号最小者。
 
 需要同时保留更多会话时，可以预留 8 个序列编号，同时执行的请求仍为 4 条。这个命令不会改变 8192 个位置的总预算。
 

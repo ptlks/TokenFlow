@@ -97,6 +97,17 @@ def fmt_signed(value, digits=1, suffix=""):
     return f"{value:+.{digits}f}{suffix}"
 
 
+def gpu_label(value):
+    if isinstance(value, dict):
+        name = value.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return "n/a"
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return "n/a"
+
+
 def quantile(values, percent):
     ordered = sorted(float(value) for value in values if finite_number(value))
     if not ordered:
@@ -238,6 +249,33 @@ def section_blocks(section):
     return blocks
 
 
+def followup_ttft_blocks(section):
+    """Aggregate client TTFT for follow-up turns (turn >= 2) from samples."""
+    rows = [row for row in as_list(as_dict(section).get("samples")) if isinstance(row, dict)]
+    rows = [
+        row
+        for row in rows
+        if finite_number(row.get("turn")) and float(row["turn"]) >= 2
+    ]
+    if not rows:
+        return None
+    values = {}
+    for arm in ARMS:
+        arm_rows = [
+            row
+            for row in rows
+            if row.get("arm") == arm and finite_number(row.get("ttft_ms"))
+        ]
+        if not arm_rows:
+            values[arm] = (None, None)
+            continue
+        ttft = [float(row["ttft_ms"]) for row in arm_rows]
+        values[arm] = (sum(ttft) / len(ttft), quantile(ttft, 95))
+    if not any(mean is not None or p95 is not None for mean, p95 in values.values()):
+        return None
+    return values
+
+
 def reused_delta_a2_a1(section, blocks):
     summary = as_dict(as_dict(section).get("summary"))
     deltas = as_dict(summary.get("deltas_a2_minus_a1"))
@@ -337,20 +375,30 @@ def collect_prefix_data(data):
         )
 
     ttft_groups = []
-    for regime, blocks in (
-        ("Fixed", fixed_blocks),
-        ("Closed-Loop", closed_blocks),
+    for regime, section, blocks in (
+        ("Fixed", fixed, fixed_blocks),
+        ("Closed-Loop", closed, closed_blocks),
     ):
-        for metric_name, key in (
-            ("Mean", "ttft_ms_mean"),
-            ("P95", "ttft_ms_p95"),
-        ):
-            ttft_groups.append(
-                (
-                    f"{regime}\n{metric_name}",
-                    {arm: to_float(blocks[arm].get(key)) for arm in ARMS},
+        follow = followup_ttft_blocks(section)
+        if follow is None:
+            for metric_name, key in (
+                ("Mean", "ttft_ms_mean"),
+                ("P95", "ttft_ms_p95"),
+            ):
+                ttft_groups.append(
+                    (
+                        f"{regime}\n{metric_name}",
+                        {arm: to_float(blocks[arm].get(key)) for arm in ARMS},
+                    )
                 )
-            )
+        else:
+            for metric_name, index in (("Mean", 0), ("P95", 1)):
+                ttft_groups.append(
+                    (
+                        f"{regime}\n{metric_name}",
+                        {arm: follow[arm][index] for arm in ARMS},
+                    )
+                )
 
     pressure_reused = {
         arm: to_float(pressure_blocks[arm].get("reused_prompt_tokens_total"))
@@ -512,23 +560,24 @@ def draw_prefix(plot_data, out_dir):
     slots = config.get("slots", "n/a")
     prefix_tokens = config.get("prefix_tokens", "n/a")
     max_tokens = config.get("max_tokens", "n/a")
-    gpu = config.get("gpu") or "n/a"
+    gpu = gpu_label(config.get("gpu"))
     generated = plot_data.get("generated_at") or "n/a"
     pressure = plot_data["pressure"]
     pressure_cfg = pressure["config"]
+    turns_label = f"(2-{turns})" if isinstance(turns, int) and turns >= 2 else "(>=2)"
 
     fig, axes = plt.subplots(
         1,
         3,
-        figsize=(18.6, 7.2),
-        gridspec_kw={"width_ratios": [1.35, 1.25, 0.95]},
+        figsize=(19.4, 7.2),
+        gridspec_kw={"width_ratios": [1.35, 1.22, 0.98]},
     )
     fig.subplots_adjust(
         top=0.765,
         bottom=0.19,
-        left=0.048,
-        right=0.985,
-        wspace=0.27,
+        left=0.045,
+        right=0.925,
+        wspace=0.30,
     )
     fig.text(
         0.045,
@@ -669,7 +718,7 @@ def draw_prefix(plot_data, out_dir):
     ax_b.set_ylabel("Client TTFT (ms)", fontsize=9.4)
     ax_b.yaxis.set_major_locator(MaxNLocator(nbins=5))
     ax_b.set_title(
-        "Panel B: Follow-up Client TTFT (Mean / P95)",
+        f"Panel B: Follow-up Turns {turns_label} Client TTFT",
         fontsize=11.8,
         weight="bold",
         loc="left",
@@ -749,6 +798,7 @@ def draw_prefix(plot_data, out_dir):
     ax_cr.yaxis.set_major_formatter(
         FuncFormatter(lambda value, _pos: f"{value:,.0f}")
     )
+    ax_cr.tick_params(axis="y", length=0, pad=6)
     ax_c.set_title(
         "Panel B2: Tight-Cache Pressure",
         fontsize=11.8,

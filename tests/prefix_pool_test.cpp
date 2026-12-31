@@ -2,7 +2,9 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
+using flow::EvictPolicy;
 using flow::PrefixPool;
 using Tokens=std::vector<std::int32_t>;
 using Input=PrefixPool::Input;
@@ -11,7 +13,184 @@ static void check(bool ok) {
     if (!ok) throw std::runtime_error("prefix invariant");
 }
 
+// Each request has one extra token to evaluate after an aligned hit.
+struct PoolTrace {
+    int budget;
+    PrefixPool pool;
+    Tokens tokens;
+    std::array<int,8> held{};
+    std::vector<std::pair<int,int>> trims;
+
+    PoolTrace(EvictPolicy policy,int budget,int align=64)
+        : budget(budget),pool(8,budget,align,policy),tokens(budget+1,1) {}
+
+    Input input(std::string_view key,int n) const {
+        return {key,std::span(tokens).first(n+1)};
+    }
+    bool operator()(int slot,int keep) {
+        check(held[slot]>=keep);
+        held[slot]=keep;
+        trims.emplace_back(slot,keep);
+        return true;
+    }
+    void check_idle(int allowed) const {
+        const int idle=pool.metrics().idle;
+        check(idle<=allowed && idle==std::accumulate(held.begin(),held.end(),0));
+    }
+    int turn(std::string_view key,int n,int expected) {
+        trims.clear();
+        const Request req{input(key,n)};
+        const auto grant=pool.acquire(req,budget,*this)[0];
+        check(grant.reused==expected && held[grant.slot]==expected);
+        held[grant.slot]=n+1;
+        pool.retire(grant.slot,req[0],budget,*this);
+        check_idle(budget);
+        return grant.slot;
+    }
+};
+
+static void check_hot_sessions(EvictPolicy policy,int budget) {
+    PoolTrace t(policy,budget);
+    for (int round=0;round<3;++round)
+        for (auto key : {"H1","H2","H3"}) t.turn(key,128,round ? 128 : 0);
+    const int long_slot=t.turn("L1",768,0);
+    const bool tight=budget==1024;
+    const bool lose_first=tight && policy==EvictPolicy::lru;
+    const bool lose_long=tight && policy!=EvictPolicy::lru;
+    const auto& stats=t.pool.metrics();
+    check(stats.evictions==(tight ? 1u : 0u));
+    check(stats.idle==(lose_long ? 384 : lose_first ? 1024 : 1152));
+    check(t.pool.best_idle(t.input("L1",768))==(lose_long ? 0 : 768));
+    if (lose_long) {
+        check(t.trims==std::vector<std::pair<int,int>>{{long_slot,768},{long_slot,0}});
+        check(t.held[long_slot]==0);
+        // Previewing a full batch would throw if any slot were still active.
+        t.pool.preview(std::array<Input,8>{});
+    }
+    // Ask together so an H1 miss cannot displace H2 before its lookup.
+    const std::array followups{t.input("H1",128),t.input("H2",128),t.input("H3",128)};
+    const auto before=stats.reused;
+    const auto grants=t.pool.acquire(followups,budget,t);
+    check(grants[0].reused==(lose_first ? 0 : 128));
+    check(grants[1].reused==128 && grants[2].reused==128);
+    check(stats.reused-before==(lose_first ? 256u : 384u));
+    for (int i=0;i<3;++i) t.pool.retire(grants[i].slot,{},budget,t);
+    t.check_idle(budget);
+    check(stats.idle==(lose_long ? 0 : 768));
+}
+
+static void check_window(EvictPolicy policy) {
+    PoolTrace t(policy,128);
+    const int old=t.turn("old",128,0);
+    t.turn("old",128,128);
+    t.turn("old",128,128);
+    const PrefixPool& view=t.pool;
+    for (int i=0;i<32;++i) {
+        check(!view.preview(Request{t.input("miss",128)})[0].reused);
+        t.turn("",128,0);
+    }
+    check(view.metrics().lookups==3);
+    // The last real hit remains in the window through 31 keyed misses.
+    for (int i=1;i<=31;++i) {
+        t.turn("cold"+std::to_string(i),128,0);
+        check(t.held[old]==128);
+    }
+    for (int i=0;i<32;++i)
+        check(view.preview(Request{t.input("old",128)})[0].reused==128);
+    const int next=t.turn("new",128,0);
+    check(t.held[old]==0 && t.held[next]==128 && view.metrics().evictions==32);
+    t.turn("new",128,128);
+    t.turn("old",128,0);
+    check(t.held[next]==128 && view.metrics().hits==3);
+}
+
+static void check_eviction_policies() {
+    for (const auto& [name,policy] : {std::pair{"lru",EvictPolicy::lru},
+                                     std::pair{"freq",EvictPolicy::freq},
+                                     std::pair{"density",EvictPolicy::density}}) {
+        check(flow::parse_evict_policy(name)==policy);
+        check(std::string_view(flow::evict_policy_name(policy))==name);
+        check_hot_sessions(policy,1024);
+        check_hot_sessions(policy,2048);
+
+        // Equal scores, reverse slot order. A shrinking budget evicts C then B.
+        PoolTrace t(policy,384);
+        for (auto key : {"A","B","C"}) t.turn(key,128,0);
+        const int c=t.turn("C",128,128);
+        const int b=t.turn("B",128,128);
+        const int a=t.turn("A",128,128);
+        t.trims.clear();
+        const auto grant=t.pool.acquire(Request{},128,t)[0];
+        check(t.trims==std::vector<std::pair<int,int>>{{c,0},{b,0}});
+        check(t.held[a]==128 && t.pool.metrics().evictions==2);
+        t.check_idle(128);
+        t.pool.retire(grant.slot,{},128,t);
+        t.check_idle(128);
+    }
+    for (auto name : {"","LRU","frequency","density ","other"}) {
+        try {
+            flow::parse_evict_policy(name);
+            check(false);
+        } catch (const std::invalid_argument&) {}
+    }
+    for (auto policy : {EvictPolicy::freq,EvictPolicy::density}) {
+        check_window(policy);
+
+        // L has more hits, but after growth its density is 3/7 versus S's 1/2.
+        PoolTrace growth(policy,448);
+        const int s=growth.turn("S",128,0);
+        growth.turn("L",64,0);
+        growth.turn("L",64,64);
+        const int l=growth.turn("L",448,64);
+        check(growth.held[s]==(policy==EvictPolicy::freq ? 0 : 128));
+        check(growth.held[l]==(policy==EvictPolicy::freq ? 448 : 0));
+
+        // Two one-chunk hits beat one three-chunk hit for freq. Density
+        // ties at 3/3 and 4/4, so the older B loses despite its two hits.
+        PoolTrace tie(policy,384);
+        const int older=tie.turn("B",64,0);
+        tie.turn("B",64,64);
+        tie.turn("B",192,64);
+        tie.turn("A",192,0);
+        const int newer=tie.turn("A",256,192);
+        check(tie.held[older]==(policy==EvictPolicy::freq ? 192 : 0));
+        check(tie.held[newer]==(policy==EvictPolicy::freq ? 0 : 256));
+
+        // A failed trim is a miss. Repeated lookups alone cannot protect A.
+        PoolTrace fallback(policy,128);
+        const int a=fallback.turn("A",128,0);
+        const Request req{fallback.input("A",128)};
+        const auto grant=fallback.pool.acquire(req,128,[&](int i,int keep) {
+            check(i==a && keep==128);
+            fallback.held[i]=0;
+            return false;
+        })[0];
+        check(grant.reused==0 && fallback.pool.metrics().fallbacks==1);
+        fallback.held[a]=129;
+        fallback.pool.retire(a,req[0],128,fallback);
+        fallback.turn("B",128,0);
+        check(fallback.held[a]==0);
+    }
+    {
+        PoolTrace t(EvictPolicy::density,768);
+        const int l=t.turn("L1",768,0);
+        for (int i=0;i<3;++i) t.turn("L1",768,768);
+        const int s=t.turn("short",128,0);
+        check(t.held[l]==768 && t.held[s]==0);
+    }
+    {
+        // (65536+1)*65536 wraps to 65536 in 32 bits, falsely tying the scores.
+        constexpr int n=2*65536;
+        PoolTrace t(EvictPolicy::density,n,2);
+        const int hot=t.turn("hot",n,0);
+        t.turn("hot",n,n);
+        const int cold=t.turn("cold",n,0);
+        check(t.held[hot]==n && t.held[cold]==0);
+    }
+}
+
 int main() {
+    check_eviction_policies();
     std::array<int,8> held{};
     auto trim=[&](int i,int keep) {
         check(held[i]>=keep);

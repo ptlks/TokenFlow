@@ -88,6 +88,7 @@ class Session : public std::enable_shared_from_this<Session> {
                 {"prefill_test",bus.prefill_test},{"chunk_tokens",bus.chunk_tokens},
                 {"prefix_limit",bus.prefix_limit},{"prefix_slots",bus.prefix_slots},
                 {"prefix_alignment",bus.prefix_alignment},
+                {"prefix_evict",evict_policy_name(bus.prefix_evict)},
                 {"prefix_generated",bus.prefix_generated},
                 {"prefix_defer_ms",bus.prefix_defer_ms},
                 {"prefix_defer_v2",bus.prefix_defer_v2},

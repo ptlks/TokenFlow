@@ -10,6 +10,24 @@
 #include <vector>
 
 namespace flow {
+enum class EvictPolicy { lru, freq, density };
+
+inline const char* evict_policy_name(EvictPolicy p) {
+    switch (p) {
+        case EvictPolicy::lru: return "lru";
+        case EvictPolicy::freq: return "freq";
+        case EvictPolicy::density: return "density";
+    }
+    throw std::invalid_argument("invalid prefix eviction policy");
+}
+
+inline EvictPolicy parse_evict_policy(std::string_view s) {
+    if (s=="lru") return EvictPolicy::lru;
+    if (s=="freq") return EvictPolicy::freq;
+    if (s=="density") return EvictPolicy::density;
+    throw std::invalid_argument("TOKENFLOW_PREFIX_EVICT must be lru, freq or density");
+}
+
 inline std::vector<std::int32_t> committed_prefix_tokens(
         std::span<const std::int32_t> input, std::span<const std::int32_t> committed_answer,
         int pos, bool include_generated) {
@@ -48,8 +66,27 @@ private:
         std::vector<std::int32_t> prompt;
         std::uint64_t source{};
     };
+    struct Access {
+        std::string key;
+        int reused_chunks=0;
+    };
+    struct EvictionRank {
+        int slot=-1;
+        std::uint64_t age=0, num=0, den=1;
+
+        bool operator<(const EvictionRank& other) const {
+            const auto left=num*other.den, right=other.num*den;
+            if (left!=right) return left<right;
+            if (age!=other.age) return age<other.age;
+            return slot<other.slot;
+        }
+    };
     int width, limit, alignment;
+    EvictPolicy policy;
     std::array<Slot,8> slots;
+    static constexpr std::size_t window=32;
+    std::array<Access,window> history{};
+    std::size_t next_access=0;
     Stats stats;
     std::uint64_t clock=0;
 
@@ -61,19 +98,37 @@ private:
         stats.idle-=int(s.prompt.size());
         s=Slot{};
     }
+    EvictionRank eviction_rank(int k) const {
+        const auto& slot=slots[k];
+        EvictionRank rank{k,slot.age};
+        if (policy==EvictPolicy::lru) return rank;
+        if (policy==EvictPolicy::density) {
+            rank.num=1;
+            rank.den=std::max<std::uint64_t>(1,slot.prompt.size()/alignment);
+        }
+        for (const auto& entry : history) {
+            if (entry.reused_chunks<=0 || entry.key!=slot.key) continue;
+            rank.num+=policy==EvictPolicy::freq ? 1 : entry.reused_chunks;
+        }
+        return rank;
+    }
     void evict(int allowed, auto& trim) {
         while (stats.idle>allowed) {
-            int i=-1;
-            for (int k=0;k<width;++k)
-                if (!slots[k].prompt.empty() && (i<0 || slots[k].age<slots[i].age)) i=k;
-            if (i<0) throw std::logic_error("invalid idle KV accounting");
-            trim(i,0);
-            forget(i);
+            EvictionRank victim;
+            for (int k=0;k<width;++k) {
+                if (slots[k].prompt.empty()) continue;
+                const auto rank=eviction_rank(k);
+                if (victim.slot<0 || rank<victim) victim=rank;
+            }
+            if (victim.slot<0) throw std::logic_error("invalid idle KV accounting");
+            trim(victim.slot,0);
+            forget(victim.slot);
             ++stats.evictions;
         }
     }
 public:
-    PrefixPool(int n, int tokens, int align=1) : width(n),limit(tokens),alignment(align) {
+    PrefixPool(int n, int tokens, int align=1, EvictPolicy policy=EvictPolicy::lru)
+        : width(n),limit(tokens),alignment(align),policy(policy) {
         if (n<1 || n>8 || tokens<0 || align<1) throw std::invalid_argument("prefix pool configuration");
     }
     const Stats& metrics() const { return stats; }
@@ -160,6 +215,13 @@ public:
                 ++stats.hits;
                 stats.reused+=reused;
             }
+            // Keyed misses advance the window too. Record actual reuse after trim fallback.
+            if (policy!=EvictPolicy::lru && !in[r].key.empty()) {
+                auto& entry=history[next_access];
+                entry.key=in[r].key;
+                entry.reused_chunks=reused/alignment;
+                next_access=(next_access+1)%history.size();
+            }
         }
         evict(std::min(limit,free),trim);
         return out;
@@ -184,6 +246,7 @@ public:
             slot.source=in.source;
             stats.idle+=keep;
         }
+        // The just-retired prefix competes with all other idle slots.
         evict(allowed,trim);
     }
 };

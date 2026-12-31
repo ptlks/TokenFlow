@@ -2,6 +2,7 @@
 #include "scheduler.hpp"
 #include "admission.hpp"
 #include "prefix_defer.hpp"
+#include "prefix_pool.hpp"
 #include "telemetry.hpp"
 #include "write_window.hpp"
 #include <atomic>
@@ -35,6 +36,7 @@ struct Channel {
     int slots = 4, engine_slots = 4, batch_size = 256;
     int step_tokens = 0, chunk_tokens = 64;
     int prefix_limit = 0, prefix_slots = 4, prefix_alignment = 1;
+    EvictPolicy prefix_evict = EvictPolicy::lru;
     bool prefix_generated = false;
     int prefix_defer_ms = 0;
     bool prefix_defer_v2 = false;

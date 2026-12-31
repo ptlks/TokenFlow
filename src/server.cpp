@@ -101,7 +101,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
     auto vocab = llama_model_get_vocab(model);
     auto batch = own<llama_batch_ext_free>(llama_batch_ext_init(ctx));
     auto greedy = own<llama_sampler_free>(llama_sampler_init_greedy());
-    PrefixPool prefixes(bus.prefix_slots,bus.prefix_limit,bus.prefix_alignment);
+    PrefixPool prefixes(bus.prefix_slots,bus.prefix_limit,bus.prefix_alignment,bus.prefix_evict);
     auto trim = [&](int slot,int keep) {
         if (keep>0) {
             auto mem=llama_get_memory(ctx);
@@ -634,6 +634,10 @@ int main(int argc,char** argv) try {
     bus.request_timing=env_int("TOKENFLOW_TIMING",0,0,1);
     bus.chunk_tokens=env_int("TOKENFLOW_CHUNK_TOKENS",prompt_chunk,1,prompt_chunk);
     bus.prefix_limit=env_int("TOKENFLOW_PREFIX_TOKENS",0,0,capacity);
+    if (const auto mode=std::getenv("TOKENFLOW_PREFIX_EVICT"); mode && *mode)
+        bus.prefix_evict=parse_evict_policy(mode);
+    if (bus.prefix_evict!=EvictPolicy::lru && !bus.prefix_limit)
+        throw std::invalid_argument("TOKENFLOW_PREFIX_EVICT requires TOKENFLOW_PREFIX_TOKENS");
     bus.prefix_generated=env_int("TOKENFLOW_PREFIX_GENERATED",0,0,1);
     if (bus.prefix_generated && !bus.prefix_limit)
         throw std::invalid_argument("TOKENFLOW_PREFIX_GENERATED requires TOKENFLOW_PREFIX_TOKENS");
