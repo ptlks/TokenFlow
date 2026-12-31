@@ -45,9 +45,10 @@ public:
     double cost(int prompt, int pos, double steps, int batch) const {
         // Conservative equal share estimate. Actual decode traffic and
         // completed short prompts can leave a larger share for this request.
+        if (batch<1 || batch>8) throw std::invalid_argument("invalid batch width");
         if (!std::isfinite(steps) || steps < 0)
             throw std::invalid_argument("invalid cost steps");
-        const int share = step_budget && batch>0 ? std::max(1,step_budget/batch) : chunk_tokens;
+        const int share = step_budget ? std::max(1,step_budget/batch) : chunk_tokens;
         const int chunks = (std::max(0,prompt-pos)+share-1)/share;
         return chunks*mixed.at(batch) + std::max(0.0,steps-(chunks>0))*decode.at(batch);
     }
@@ -55,6 +56,7 @@ public:
         lengths[bucket(prompt,limit)].add(produced);
     }
     void observe(int active, bool prefill, double ms) {
+        if (active<1 || active>8) throw std::invalid_argument("invalid batch width");
         if (!std::isfinite(ms) || ms < 0)
             throw std::invalid_argument("invalid observed latency");
         auto& mean = (prefill ? mixed : decode).at(active);

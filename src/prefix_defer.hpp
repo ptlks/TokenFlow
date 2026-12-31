@@ -389,7 +389,12 @@ inline std::vector<Id> prefix_holds(const PrefixPool& pool, const Online& speed,
             }
         }
         if (wait.active() && !estimate) {
-            release_prefix_wait(wait,defer_cancel_reason(wait,now),now);
+            const auto parent=std::ranges::find(active,wait.parent,&PrefixJob::id);
+            const bool parent_live=parent!=active.end() && !parent->cancelled && parent->produced<parent->limit;
+            const auto reason=expired ? DeferReason::timeout :
+                              (shared && parent_live) ? DeferReason::revised :
+                              defer_cancel_reason(wait,now);
+            release_prefix_wait(wait,reason,now);
         } else if (estimate) {
             wait.estimate=estimate;
             const bool over=!estimate->fits();

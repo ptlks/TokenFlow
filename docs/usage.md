@@ -141,7 +141,7 @@ TOKENFLOW_PREFIX_TOKENS=2048 bash tools/serve.sh 8097 fcfs
 
 |设置|含义|
 |---|---|
-|`TOKENFLOW_PREFIX_TOKENS`|所有空闲序列合计最多保留的位置数，0 关闭。开启时至少 32 且不超过 KV 总预算。默认按 64 对齐时，至少保留 64 才可能命中。|
+|`TOKENFLOW_PREFIX_TOKENS`|所有空闲序列合计最多保留的位置数，0 关闭。开启时不能超过 KV 总预算，且不能低于当前对齐下的有效最小可命中长度 `ceil(32 / prefix_alignment) * prefix_alignment`（默认按 64 对齐时至少为 64；关闭对齐时至少为 32）。|
 |`TOKENFLOW_PREFIX_EVICT`|可选 `lru`（默认）、`freq`、`density` 或 `decay`。非默认策略要求 `TOKENFLOW_PREFIX_TOKENS` 大于 0。`/metrics` 的 `prefix_evict` 显示当前策略。|
 |`TOKENFLOW_PREFIX_GENERATED`|Defaults to `0` (prompt only). Set to `1` to include answer tokens. Requires a positive `TOKENFLOW_PREFIX_TOKENS` when enabled.|
 |`TOKENFLOW_PREFIX_SLOTS`|可用于活跃请求或空闲前缀的序列总数，默认等于执行槽数，不能超过 `TOKENFLOW_ENGINE_SLOTS`。|
