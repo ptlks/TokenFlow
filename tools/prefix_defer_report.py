@@ -181,6 +181,9 @@ def read(source,*,defer_ms=300,verify_data=False):
             cfg=b.get("config")
             gpu=b.get("gpu")
             expected=expected_config(defer_ms)
+            if "prefix_defer_v2" in (cfg or {}):
+                require(type(cfg["prefix_defer_v2"]) is bool,"invalid prefix_defer_v2")
+                expected["prefix_defer_v2"]=cfg["prefix_defer_v2"]
             require(isinstance(cfg,dict) and set(cfg)==set(expected)|{"qwen.gguf","tokenflow"},
                     "configuration keys changed")
             require(all(cfg.get(k)==v for k,v in expected.items()),

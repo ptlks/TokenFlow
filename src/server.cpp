@@ -29,7 +29,7 @@ struct State {
     int reused{};
     bool keep_prefix{};
     PrefixWait prefix_wait{};
-    bool counted_active{}, counted_over_cap{}, counted_low_gain{};
+    PrefixAccounting prefix_accounting{};
     RequestTiming timing{};
     LengthHistory::Estimate length{};
     double cap_ms{}, median_ms{}, mean_ms{};
@@ -121,30 +121,7 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
         }
     } cancel_waits{bus};
     auto account = [&](State& state) {
-        const auto& wait=state.prefix_wait;
-        if (wait.reason==DeferReason::over_cap && !state.counted_over_cap) {
-            ++bus.prefix_defer_over_cap;
-            state.counted_over_cap=true;
-        }
-        if (wait.reason==DeferReason::low_gain && !state.counted_low_gain) {
-            ++bus.prefix_defer_low_gain;
-            state.counted_low_gain=true;
-        }
-        if (state.counted_active==wait.active()) return;
-        state.counted_active=wait.active();
-        if (wait.active()) {
-            ++bus.prefix_deferred;
-            ++bus.prefix_defer_active;
-        } else {
-            --bus.prefix_defer_active;
-            switch (wait.reason) {
-                case DeferReason::timeout: ++bus.prefix_defer_timeout; break;
-                case DeferReason::completed: ++bus.prefix_defer_completed; break;
-                case DeferReason::cancelled: ++bus.prefix_defer_cancelled; break;
-                case DeferReason::revised: ++bus.prefix_defer_revised; break;
-                default: break;
-            }
-        }
+        state.prefix_accounting.observe(bus,state.prefix_wait);
     };
     auto publish = [&] {
         int positions = 0;
@@ -349,14 +326,16 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
             auto view = [&](const Request& req) {
                 const auto& s=requests.at(req.id);
                 return PrefixJob{req.id,req.arrival,{s.job->cache_key,s.input},
-                                 req.limit,s.pos,s.produced,s.job->cancelled.load()};
+                                 req.limit,s.pos,s.produced,s.job->cancelled.load(),req.reserve()};
             };
             for (const auto& req : scheduler.active()) running.push_back(view(req));
             for (const auto& req : scheduler.waiting())
                 waiting.push_back({view(req),requests.at(req.id).prefix_wait});
             const int width=std::clamp(int(running.size()),1,config.slots);
+            const PrefixDeferPolicy policy{config.slots,bus.prefix_defer_v2,
+                                           config.capacity-scheduler.used()};
             auto deferred=prefix_holds(prefixes,predictor,width,running,waiting,
-                                       decision_ms,bus.prefix_defer_ms,gate.limit_ms);
+                                       decision_ms,bus.prefix_defer_ms,gate.limit_ms,policy);
             for (const auto& req : scheduler.waiting()) account(requests.at(req.id));
             scheduler.step(decision_ms,deferred);
         } else scheduler.step(decision_ms);
@@ -528,13 +507,24 @@ void infer(Channel& bus,llama_context* ctx,const llama_model* model,Config confi
                     stats["reused_prompt_tokens"]=state.reused;
                     state.keep_prefix=!state.job->cache_key.empty() && !state.job->cancelled;
                 }
-                if (bus.prefix_defer_ms && !state.job->cache_key.empty()) {
+                if (bus.prefix_defer_ms>0 && !state.job->cache_key.empty()) {
                     const auto& wait=state.prefix_wait;
                     json::object detail{{"reason",defer_reason_name(wait.reason)},{"defer_ms",wait.defer_ms},
                                         {"overrun_ms",wait.overrun_ms},{"parent_hit",wait.parent_hit}};
+                    if (bus.prefix_defer_v2) detail["congestion_entered"]=wait.congestion_entered;
                     if (wait.estimate) {
                         detail["remaining_ms"]=wait.estimate->remaining_ms;
                         detail["saving_ms"]=wait.estimate->saving_ms;
+                        if (bus.prefix_defer_v2) {
+                            const auto& e=*wait.estimate;
+                            detail["decision_width"]=e.decision_width;
+                            detail["decision_waiting"]=e.decision_waiting;
+                            detail["decode_jobs"]=e.decode_jobs;
+                            detail["parent_produced"]=e.parent_produced;
+                            detail["parent_prefill_left"]=e.parent_prefill_left;
+                            detail["effective_saving_ms"]=e.effective_saving_ms;
+                            detail["budget_ms"]=e.budget_ms;
+                        }
                     }
                     stats["prefix_defer_v1"]=std::move(detail);
                 }
@@ -612,6 +602,7 @@ int main(int argc,char** argv) try {
         throw std::invalid_argument("prefix cache requires >=32 positions, fixed KV reservation and tracing off");
     bus.step_tokens=env_int("TOKENFLOW_STEP_TOKENS",0,0,bus.batch_size);
     bus.prefix_defer_ms=env_int("TOKENFLOW_PREFIX_DEFER_MS",0,0,1000);
+    bus.prefix_defer_v2=env_int("TOKENFLOW_PREFIX_DEFER_V2",0,0,1);
     if (bus.prefix_defer_ms && (bus.prefix_limit<PrefixPool::minimum || policy!=Policy::fcfs ||
             bus.step_tokens || (admission.mode!=Gate::off && admission.mode!=Gate::expire)))
         throw std::invalid_argument("prefix defer requires prefix cache, FCFS, fixed chunks and off or expire");

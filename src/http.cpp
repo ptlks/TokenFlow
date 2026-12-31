@@ -85,6 +85,7 @@ class Session : public std::enable_shared_from_this<Session> {
                 {"prefix_limit",bus.prefix_limit},{"prefix_slots",bus.prefix_slots},
                 {"prefix_alignment",bus.prefix_alignment},
                 {"prefix_defer_ms",bus.prefix_defer_ms},
+                {"prefix_defer_v2",bus.prefix_defer_v2},
                 {"prefix_deferred",bus.prefix_deferred.load()},
                 {"prefix_defer_active",bus.prefix_defer_active.load()},
                 {"prefix_defer_timeout",bus.prefix_defer_timeout.load()},

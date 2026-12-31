@@ -1,6 +1,7 @@
 #pragma once
 #include "scheduler.hpp"
 #include "admission.hpp"
+#include "prefix_defer.hpp"
 #include "telemetry.hpp"
 #include "write_window.hpp"
 #include <atomic>
@@ -34,6 +35,7 @@ struct Channel {
     int step_tokens = 0, chunk_tokens = 64;
     int prefix_limit = 0, prefix_slots = 4, prefix_alignment = 1;
     int prefix_defer_ms = 0;
+    bool prefix_defer_v2 = false;
     std::atomic_int prefix_deferred{}, prefix_defer_active{}, prefix_defer_timeout{},
                     prefix_defer_completed{}, prefix_defer_hits{}, prefix_defer_cancelled{},
                     prefix_defer_over_cap{}, prefix_defer_low_gain{}, prefix_defer_revised{};
@@ -55,6 +57,37 @@ struct Channel {
                     steps{}, tokens{}, bypasses{}, opportunities{}, blocked{}, calibrated{};
     std::atomic_bool stop{};
     std::atomic<double> margin{0.2};
+};
+
+// One instance per request. Upgrading a live wait changes its budget but
+// has no active-state edge, so it cannot count as a second deferral.
+struct PrefixAccounting {
+    bool active{}, over_cap{}, low_gain{};
+    void observe(Channel& bus, const PrefixWait& wait) {
+        if (wait.reason==DeferReason::over_cap && !over_cap) {
+            ++bus.prefix_defer_over_cap;
+            over_cap=true;
+        }
+        if (wait.reason==DeferReason::low_gain && !low_gain) {
+            ++bus.prefix_defer_low_gain;
+            low_gain=true;
+        }
+        if (active==wait.active()) return;
+        active=wait.active();
+        if (active) {
+            ++bus.prefix_deferred;
+            ++bus.prefix_defer_active;
+        } else {
+            --bus.prefix_defer_active;
+            switch (wait.reason) {
+                case DeferReason::timeout: ++bus.prefix_defer_timeout; break;
+                case DeferReason::completed: ++bus.prefix_defer_completed; break;
+                case DeferReason::cancelled: ++bus.prefix_defer_cancelled; break;
+                case DeferReason::revised: ++bus.prefix_defer_revised; break;
+                default: break;
+            }
+        }
+    }
 };
 void serve(Channel& channel, unsigned short port, std::function<void()> engine);
 }

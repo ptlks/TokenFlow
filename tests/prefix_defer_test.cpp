@@ -1,4 +1,6 @@
 #include "prefix_defer.hpp"
+#include "service.hpp"
+#include <algorithm>
 #include <array>
 #include <random>
 #include <source_location>
@@ -12,7 +14,232 @@ static void check(bool ok, std::source_location at=std::source_location::current
     if (!ok) throw std::runtime_error("prefix defer invariant at line "+std::to_string(at.line()));
 }
 
+static void test_congestion_gain() {
+    const Tokens tokens(1025,1);
+    const Online speed;
+    const PrefixPool pool(4,1024,64);
+    const PrefixJob parent{1,0,{"k",tokens},2,1025,1};
+    const PrefixJob other{2,0,{"other",tokens},2,1025,1};
+    const PrefixJob child{5,0,{"k",tokens},8,0,0};
+    const std::vector<Id> held{child.id};
+    std::array active{parent,other,other};
+    active[2].id=3;
+    PrefixWait wait;
+    std::array waiting{PrefixCandidate{child,wait}};
+    auto decide=[&](int width, int slots, double now=0, bool v2=true) {
+        return prefix_holds(pool,speed,width,std::span(active).first(width),waiting,
+                            now,300,0,{slots,v2});
+    };
+
+    // T06-T09: synthetic 4-slot and 2-slot boundary cases using Online's
+    // deterministic cold-start costs. Vary both shared work and decode length.
+    auto shared=[&](int chunks) {
+        active[0].input.tokens=std::span(tokens).first(chunks*64);
+        active[0].pos=chunks*64;
+    };
+    shared(4);
+    active[0].limit=20; // R=304 > 300 (v1 over_cap), S=160, K=4, delta=40-16=24, G=160+min(300,3*4*24)=448.
+    check(decide(3,4,0,false).empty() && wait.reason==DeferReason::over_cap);
+    check(decide(3,4)==held && wait.congestion_entered && wait.estimate);
+    check(wait.estimate->remaining_ms==304 && wait.estimate->saving_ms==160);
+    check(wait.estimate->effective_saving_ms==448 && wait.estimate->decode_jobs==3);
+    check(wait.estimate->decision_width==3 && wait.estimate->decision_waiting==1);
+    check(wait.estimate->parent_produced==1 && !wait.estimate->parent_prefill_left);
+    // Once congestion mode is entered, dropping pressure alone keeps the wait
+    // active if R < G still holds (width=2: R=266 < G=272); only when R genuinely exceeds G does it release (width=1: R=228 > G=152).
+    check(decide(2,4,10)==held && wait.congestion_entered && wait.deadline_ms==600);
+    check(decide(1,4,15).empty() && wait.reason==DeferReason::revised);
+    check(decide(3,4,16).empty() && wait.deadline_ms==600 && wait.congestion_entered);
+
+    wait={};
+    shared(9);
+    active[0].limit=39; // Even G=660 cannot buy a 608 ms wait.
+    check(decide(3,4).empty() && wait.reason==DeferReason::over_cap && !wait.entered);
+    active[0].produced=0;
+    active[0].pos-=64;
+    active[0].limit=19; // A parent in prefill only gets the v1 budget.
+    check(decide(3,4).empty() && wait.estimate && wait.estimate->budget_ms==300);
+    check(wait.estimate->decode_jobs==2 && wait.estimate->parent_prefill_left==64);
+    check(wait.estimate->effective_saving_ms==wait.estimate->saving_ms);
+    active[0].limit=1;
+    check(decide(3,4)==held && !wait.congestion_entered && wait.deadline_ms==300);
+
+    wait={};
+    active[0]=parent;
+    shared(7);
+    // At width=1, mixed=25, decode=12, delta=13: S=175, G=175+7*13=266.
+    // Use R=252 (limit=22): v1 low_gain/over_cap fails (252>=175), v2 succeeds (252<266).
+    active[0].limit=22;
+    check(decide(1,4).empty() && wait.reason==DeferReason::low_gain);
+    check(decide(1,2)==held && wait.congestion_entered && wait.estimate && wait.estimate->decode_jobs==1);
+    check(wait.estimate->effective_saving_ms==266 && wait.deadline_ms==600);
+    active[0].cancelled=true;
+    check(decide(1,2,20).empty() && wait.reason==DeferReason::cancelled);
+    active[0].cancelled=false;
+    check(decide(1,2,21).empty() && wait.defer_ms==20);
+
+    // When v1 already succeeds under pressure, stay in pure v1 (no premature v2 upgrade).
+    wait={};
+    active[0]=parent;
+    shared(7);
+    active[0].limit=5; // R=48 < S=175 and <= 300.
+    check(decide(1,2)==held && !wait.congestion_entered && wait.deadline_ms==300);
+
+    wait={};
+    shared(6);
+    // At width=1, K=6, S=150, G=150+6*13=228. R=228 (limit=20) is not profitable.
+    active[0].limit=20;
+    check(decide(1,2).empty() && wait.reason==DeferReason::low_gain && !wait.entered);
+    shared(16);
+    // At width=1, K=16, S=400, G=400+min(300,16*13)=608.
+    active[0].limit=52;
+    check(decide(1,2).empty() && wait.reason==DeferReason::over_cap);
+    active[0].limit=51; // R=600 fits both <608 and <=600.
+    check(decide(1,2)==held && wait.estimate && wait.estimate->remaining_ms==600);
+    check(decide(1,2,1).empty() && wait.reason==DeferReason::revised);
+
+    // T14-T15: zero incremental saving, mixed<=decode, uncapped and saturated externality.
+    check(prefix_congestion_gain(0,0,3,40,16,300)==0 && prefix_congestion_gain(50,2,0,40,16,300)==50);
+    check(prefix_congestion_gain(50,2,3,16,20,300)==50);
+    check(prefix_congestion_gain(160,4,3,40,16,300)==448 && prefix_congestion_gain(500,10,3,80,26,300)==800);
+    check(prefix_congestion_gain(500,10,3,80,26,17)==517);
+    PrefixPool cached(2,1024,64);
+    auto trim=[](int,int) { return true; };
+    const std::array needs{child.input};
+    int slot=cached.acquire(needs,1024,trim)[0].slot;
+    cached.retire(slot,child.input,1024,trim);
+    wait={};
+    active[0]=parent;
+    check(prefix_holds(cached,speed,3,active,waiting,0,300,0,{4,true}).empty());
+    check(!wait.entered && wait.estimate && !wait.estimate->effective_saving_ms);
+
+    // After v1 expires, skip only the prefill parent. A larger but infeasible
+    // saving must not mask the feasible decoding parent, in either scan order.
+    active[0].produced=0;
+    active[0].pos=961;
+    active[1].input=parent.input;
+    active[1].limit=39;
+    active[2].input={"k",std::span(tokens).first(128)};
+    for (int i=0;i<2;++i) {
+        wait={};
+        check(decide(3,4,700)==held && wait.parent==3 && wait.deadline_ms==1300);
+        check(wait.estimate && wait.estimate->decode_jobs==2);
+        std::ranges::reverse(active);
+    }
+}
+
+static void test_congestion_budget() {
+    const Tokens tokens(129,1);
+    const PrefixPool pool(4,256,64);
+    const Online speed;
+    const PrefixJob parent{1,0,{"k",tokens},2,129,1};
+    const PrefixJob other{2,0,{"other",tokens},2,129,1};
+    const PrefixJob child{4,50,{"k",tokens},8,0,0,false,137};
+    PrefixWait wait;
+    std::array waiting{PrefixCandidate{child,wait}};
+    std::array active{parent};
+    const std::vector<Id> held{child.id};
+    auto decide=[&](double now, int expire=0, int free_kv=-1, int defer=300) {
+        return prefix_holds(pool,speed,1,active,waiting,now,defer,expire,{2,true,free_kv});
+    };
+
+    // T01: the second switch alone cannot even start an estimate.
+    check(decide(50,0,-1,0).empty());
+    check(!wait.entered && !wait.congestion_entered && !wait.estimate &&
+          wait.reason==DeferReason::none && !wait.started_ms && !wait.deadline_ms);
+
+    // T10-T13: natural queueing consumes admission time, never the 2D clock.
+    check(decide(800)==held && wait.congestion_entered && wait.started_ms==800);
+    check(wait.deadline_ms==1400 && wait.estimate && wait.estimate->budget_ms==600);
+    check(decide(1388)==held && wait.deadline_ms==1400 && wait.estimate->budget_ms==12);
+    check(decide(1400).empty() && wait.reason==DeferReason::timeout);
+    check(wait.defer_ms==600 && !wait.overrun_ms && decide(1500).empty());
+    wait={};
+    check(decide(800,762)==held && wait.deadline_ms==812);
+    check(decide(815,762).empty() && wait.reason==DeferReason::timeout);
+    check(wait.defer_ms==15 && wait.overrun_ms==3);
+    wait={};
+    check(decide(800,761).empty() && !wait.entered && wait.reason==DeferReason::over_cap);
+    check(decide(811,761).empty() && !wait.entered);
+
+    // T19: a full scheduler, an earlier FCFS request (even unkeyed), or
+    // insufficient KV all postpone the first opportunity to take a slot.
+    wait={};
+    std::array full{parent,other};
+    check(prefix_holds(pool,speed,2,full,waiting,60,300,0,{2,true}).empty());
+    check(!wait.entered && !wait.started_ms);
+    PrefixWait prior;
+    std::array queue{PrefixCandidate{other,prior},PrefixCandidate{child,wait}};
+    for (auto key : {"other",""}) {
+        queue[0].job.input.key=key;
+        check(prefix_holds(pool,speed,1,active,queue,70,300,0,{2,true}).empty());
+        check(!wait.entered && !wait.congestion_entered);
+    }
+    check(decide(80,0,136).empty() && !wait.entered);
+    check(decide(800,0,137)==held && wait.started_ms==800 && wait.deadline_ms==1400);
+
+    // The earlier unkeyed job leaves a second slot, but must reserve KV.
+    wait={};
+    queue[0].job.reserve=100;
+    check(prefix_holds(pool,speed,1,active,queue,60,300,0,{3,true,236}).empty());
+    check(!wait.entered);
+    check(prefix_holds(pool,speed,1,active,queue,70,300,0,{3,true,237})==held);
+    check(wait.active() && !wait.congestion_entered && wait.deadline_ms==350);
+
+    // A held job consumes neither the free slot nor the KV needed by its
+    // successor. A cancelled candidate is likewise absent from the FCFS scan.
+    wait={};
+    prior={};
+    queue[0].job=child;
+    queue[0].job.id=3;
+    check(prefix_holds(pool,speed,1,active,queue,800,300,0,{2,true,137})==
+          std::vector<Id>{3,4});
+    check(wait.congestion_entered && prior.congestion_entered);
+    check(wait.estimate && wait.estimate->decision_waiting==2);
+    wait={};
+    queue[0].job.cancelled=true;
+    check(prefix_holds(pool,speed,1,active,queue,90,300,0,{2,true,137})==held);
+    check(prior.reason==DeferReason::cancelled && wait.started_ms==90);
+
+    // T21: count exactly the active-state edges used by the server. A new
+    // matching parent and a full scheduler must not rebind or restart a wait.
+    wait={};
+    auto better=parent;
+    better.id=3;
+    std::array running{parent,other,better};
+    Channel bus;
+    PrefixAccounting accounting;
+    auto step=[&](int width, double now) {
+        auto result=prefix_holds(pool,speed,width,std::span(running).first(width),
+                                 waiting,now,300,0,{3,true});
+        accounting.observe(bus,wait);
+        return result;
+    };
+    check(step(1,100)==held && !wait.congestion_entered && wait.deadline_ms==350);
+    running[0].limit=3;
+    check(step(3,330)==held && wait.congestion_entered && wait.deadline_ms==700);
+    check(step(3,500)==held && wait.deadline_ms==700 && wait.started_ms==100);
+    check(wait.parent==1 && bus.prefix_deferred==1 && bus.prefix_defer_active==1);
+    check(step(3,701).empty() && wait.reason==DeferReason::timeout && wait.overrun_ms==1);
+    check(step(2,702).empty() && bus.prefix_deferred==1 && bus.prefix_defer_active==0);
+    check(wait.parent==1 && bus.prefix_defer_timeout==1 && bus.prefix_defer_revised==0);
+
+    // A late first pressure observation can only use the *remaining* 2D
+    // budget, even if the original arrival-based window is already spent.
+    wait={};
+    accounting={};
+    check(step(1,100)==held && !wait.congestion_entered);
+    check(step(2,400)==held && wait.deadline_ms==700 && wait.estimate);
+    check(wait.estimate->budget_ms==300 && wait.started_ms==100);
+    release_prefix_wait(wait,DeferReason::completed,405);
+    accounting.observe(bus,wait);
+    check(step(2,406).empty() && bus.prefix_deferred==2 && bus.prefix_defer_active==0);
+    check(bus.prefix_defer_completed==1 && bus.prefix_defer_timeout==1);
+}
+
 int main() {
+    test_congestion_gain();
+    test_congestion_budget();
     const Tokens tokens(129,1);
     const PrefixPool pool(3,256,64);
     const Online speed;
