@@ -24,6 +24,9 @@ TARGET_TTFT=500
 TARGET_TPOT=25
 CONFIG=dict(workload="history-poisson-v1",seed=SEED,sizes=list(SIZES),policy="fcfs",
             limit=LIMIT,engine_slots=8,batch=512,ttft_ms=TARGET_TTFT,tpot_ms=TARGET_TPOT)
+DEFER_COUNTERS=("prefix_deferred","prefix_defer_timeout","prefix_defer_completed",
+                "prefix_defer_hits","prefix_defer_cancelled","prefix_defer_over_cap",
+                "prefix_defer_low_gain","prefix_defer_revised")
 
 
 def schedule(trial,rate):
@@ -57,10 +60,12 @@ def _send_after(previous,*args,**kwargs):
     return request(*args,**kwargs)
 
 
-def measure(pool,trial,rate,blocks,*,serial=False):
+def measure(pool,trial,rate,blocks,*,serial=False,include_defer=False):
     before=idle()
     if before["idle_prefix_tokens"]:
         raise RuntimeError("prefixes left from warm-up")
+    if include_defer and before["prefix_defer_active"]:
+        raise RuntimeError("prefix defer left from previous run")
     start=time.monotonic()+.25
     jobs=[]
     first={}
@@ -82,8 +87,13 @@ def measure(pool,trial,rate,blocks,*,serial=False):
         rows.append(dict(**r,session=session,turns=turns,group=n,at_ms=offset*1000))
     after=idle()
     delta={k:after[k]-before[k] for k in (*COUNTERS,"tokens","queue_full","steps")}
-    return dict(samples=rows,counters=delta,final_idle=after["idle_prefix_tokens"],
+    result=dict(samples=rows,counters=delta,final_idle=after["idle_prefix_tokens"],
                 peak_reserved=after["peak_reserved"])
+    if include_defer:
+        if after["prefix_defer_active"]:
+            raise RuntimeError("prefix defer still active")
+        result["defer_counters"]={k:after[k]-before[k] for k in DEFER_COUNTERS}
+    return result
 
 
 def run(path,control=False):

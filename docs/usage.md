@@ -155,6 +155,14 @@ TOKENFLOW_ENGINE_SLOTS=8 TOKENFLOW_PREFIX_SLOTS=8 TOKENFLOW_PREFIX_TOKENS=4096 b
 
 监控中的 `reserved` 包含活动请求已写入和尚未写入的位置。`idle_prefix_tokens` 是额外的可回收位置，两项之和不超过逻辑预算。两项都反映位置数，不能换算成实际显存降幅。`prefix_lookups` 只统计带键并开始执行的请求，`prefix_hits` 统计其中命中的次数。用 `python3 tests/prefix_http.py` 可运行真实断连及回收验证。
 
+### 有界前缀等待
+
+用 `TOKENFLOW_PREFIX_DEFER_MS=300 bash tools/serve.sh 8097 fcfs` 开启，单位为毫秒，范围 `0..1000`，默认 `0` 关闭。开启后，带相同 `prompt_cache_key` 的追问若能与正在执行的前序共享前缀，可在硬截止内暂缓进入执行槽，等前序完成后直接复用其前缀。前提是已开启前缀缓存且保留上限至少 32；只支持 `fcfs`、固定分块（`TOKENFLOW_STEP_TOKENS=0`）以及排队模式 `off` 或 `expire`，不满足时启动直接报错退出。
+
+截止在调度轮次检查。前序若在同步批次结束后才释放追问，等待可能越过截止，超出量记在 `overrun_ms`。`/metrics` 增加 `prefix_defer_ms`、`prefix_deferred`、`prefix_defer_active`、`prefix_defer_timeout`、`prefix_defer_completed`、`prefix_defer_hits`、`prefix_defer_cancelled`、`prefix_defer_over_cap`、`prefix_defer_low_gain`、`prefix_defer_revised`。仅当开启且请求带有效会话键时，SSE 末帧 `tokenflow.prefix_defer_v1` 给出 `reason`、`defer_ms`、`overrun_ms`、`parent_hit`，有估时结果时另含 `remaining_ms`、`saving_ms`。
+
+运行 `python3 tests/prefix_defer_http.py` 可做真实 GPU 校验；离线单测为 `python3 tests/prefix_defer_test.py`。
+
 ## 慢客户端和断开
 
 [写入额度](../src/write_window.hpp)从推理线程提交消息之前开始扣，直到写完或释放回调。每条连接最多允许 64 帧、256 KiB 未写完的正文，两项任一超限会关闭该连接。此时 SSE 可能已发出 HTTP 200，不能改成 429。整个服务的未写完帧数、正文总字节、累计超限次数分别是 `pending_frames`、`pending_bytes`、`write_overflows`。模型生成完成与客户端读完是两个事件。
